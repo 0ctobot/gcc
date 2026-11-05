@@ -54,6 +54,8 @@ along with GCC; see the file COPYING3.  If not see
 #include "langhooks.h"
 #include "tree-vector-builder.h"
 #include "optabs-tree.h"
+#include "tree-affine.h"
+#include "gimple-range.h"
 
 
 /*************************************************************************
@@ -3419,6 +3421,233 @@ vect_get_main_loop_result (loop_vec_info loop_vinfo, tree main_loop_value,
   return phi_result;
 }
 
+/* Return true if COND holds whenever the loop of LOOP_VINFO is entered,
+   according to the conditions guarding the loop or the assumptions that it is
+   versioned for.  */
+
+static bool
+vect_known_on_entry_p (loop_vec_info loop_vinfo, tree cond)
+{
+  if (integer_nonzerop (simplify_using_initial_conditions
+			  (LOOP_VINFO_LOOP (loop_vinfo), cond)))
+    return true;
+
+  tree assumptions = LOOP_VINFO_NITERS_ASSUMPTIONS (loop_vinfo);
+  if (!assumptions)
+    return false;
+
+  /* The last assumption can be COND itself, which folding doesn't detect if the
+     operands of the comparison aren't simple.  */
+  if (TREE_CODE (assumptions) == TRUTH_AND_EXPR
+      && operand_equal_p (TREE_OPERAND (assumptions, 1), cond))
+    return true;
+
+  return integer_zerop (fold_build2 (TRUTH_AND_EXPR, boolean_type_node,
+				     assumptions, invert_truthvalue (cond)));
+}
+
+/* Return true if OP is known not to be VALUE whenever the loop of LOOP_VINFO is
+   entered.  */
+
+static bool
+vect_not_equal_on_entry_p (loop_vec_info loop_vinfo, tree op, tree value)
+{
+  int_range_max r (TREE_TYPE (op));
+  if (get_range_query (cfun)->range_on_edge
+	(r, loop_preheader_edge (LOOP_VINFO_LOOP (loop_vinfo)), op)
+      && !r.undefined_p ()
+      && !r.contains_p (wi::to_wide (value)))
+    return true;
+
+  /* The assumptions are in terms of expanded operands.  */
+  op = expand_simple_operations (op);
+  return vect_known_on_entry_p (loop_vinfo,
+				fold_build2 (NE_EXPR, boolean_type_node, op,
+					     value));
+}
+
+/* Return true if OP0 CODE OP1, which holds whenever the loop of LOOP_VINFO is
+   entered, proves that its NITERS isn't 0.  NEG_NITERS is -NITERS as an affine
+   combination and CACHE is the cache for expanding affine combinations.  LIMIT
+   is the number of conditions that may still be looked at.  */
+
+static bool
+vect_cond_niters_nonzero_p (loop_vec_info loop_vinfo, tree_code code, tree op0,
+			    tree op1, aff_tree *neg_niters,
+			    name_expansion_cache_t *cache,
+			    unsigned int *limit)
+{
+  if (*limit == 0)
+    return false;
+  --*limit;
+
+  tree op_type = TREE_TYPE (op0);
+  if (TREE_CODE (op_type) == BOOLEAN_TYPE
+      && TREE_CODE (op0) == SSA_NAME
+      && (code == NE_EXPR || code == EQ_EXPR)
+      && integer_zerop (op1))
+    {
+      gassign *def = dyn_cast <gassign *> (SSA_NAME_DEF_STMT (op0));
+      if (!def)
+	return false;
+
+      /* Both operands of an AND are true if it's true, and both operands of an
+	 IOR are false if it's false.  */
+      tree_code def_code = gimple_assign_rhs_code (def);
+      if (def_code == (code == NE_EXPR ? BIT_AND_EXPR : BIT_IOR_EXPR))
+	return (vect_cond_niters_nonzero_p (loop_vinfo, code,
+					    gimple_assign_rhs1 (def), op1,
+					    neg_niters, cache, limit)
+		|| vect_cond_niters_nonzero_p (loop_vinfo, code,
+					       gimple_assign_rhs2 (def), op1,
+					       neg_niters, cache, limit));
+
+      if (TREE_CODE_CLASS (def_code) != tcc_comparison)
+	return false;
+      op0 = gimple_assign_rhs1 (def);
+      op1 = gimple_assign_rhs2 (def);
+      op_type = TREE_TYPE (op0);
+      code = (code == NE_EXPR
+	      ? def_code : invert_tree_comparison (def_code, false));
+    }
+
+  tree type = neg_niters->type;
+  if (code == EQ_EXPR
+      || (!INTEGRAL_TYPE_P (op_type) && !POINTER_TYPE_P (op_type))
+      || TYPE_PRECISION (op_type) != TYPE_PRECISION (type))
+    return false;
+
+  /* Make OP0 the larger operand.  */
+  if (code == LT_EXPR || code == LE_EXPR)
+    {
+      std::swap (op0, op1);
+      code = swap_tree_comparison (code);
+    }
+
+  /* If OP1 is less than the minimum of two values, then it's less than both.
+     If OP0 is greater than the maximum of two values, then it's greater than
+     both.  Guards that share an operand can have been merged like that.  */
+  if (code != NE_EXPR)
+    {
+      gassign *def;
+      if (TREE_CODE (op0) == SSA_NAME
+	  && (def = dyn_cast <gassign *> (SSA_NAME_DEF_STMT (op0)))
+	  && gimple_assign_rhs_code (def) == MIN_EXPR
+	  && (vect_cond_niters_nonzero_p (loop_vinfo, code,
+					  gimple_assign_rhs1 (def), op1,
+					  neg_niters, cache, limit)
+	      || vect_cond_niters_nonzero_p (loop_vinfo, code,
+					     gimple_assign_rhs2 (def), op1,
+					     neg_niters, cache, limit)))
+	return true;
+      if (TREE_CODE (op1) == SSA_NAME
+	  && (def = dyn_cast <gassign *> (SSA_NAME_DEF_STMT (op1)))
+	  && gimple_assign_rhs_code (def) == MAX_EXPR
+	  && (vect_cond_niters_nonzero_p (loop_vinfo, code, op0,
+					  gimple_assign_rhs1 (def),
+					  neg_niters, cache, limit)
+	      || vect_cond_niters_nonzero_p (loop_vinfo, code, op0,
+					     gimple_assign_rhs2 (def),
+					     neg_niters, cache, limit)))
+	return true;
+    }
+
+  /* Compare NITERS with OP0 - OP1, and also with OP1 - OP0 if the condition
+     doesn't say which of the two is larger.  */
+  aff_tree diff, aff_op1;
+  tree_to_aff_combination_expand (fold_convert (type, op0), type, &diff,
+				  cache);
+  tree_to_aff_combination_expand (fold_convert (type, op1), type, &aff_op1,
+				  cache);
+  aff_combination_scale (&aff_op1, -1);
+  aff_combination_add (&diff, &aff_op1);
+  if (code == NE_EXPR)
+    {
+      aff_tree neg_diff = diff;
+      aff_combination_scale (&neg_diff, -1);
+      aff_combination_add (&neg_diff, neg_niters);
+      if (aff_combination_zero_p (&neg_diff))
+	return true;
+    }
+  aff_combination_add (&diff, neg_niters);
+  if (!aff_combination_const_p (&diff))
+    return false;
+
+  /* If NITERS is OP0 - OP1, then it's only 0 if the two are equal.  */
+  if (known_eq (diff.offset, 0))
+    return code != GE_EXPR;
+
+  /* If NITERSM1 is OP0 - OP1 and OP0 isn't less than OP1, then adding 1 to it
+     can only overflow if OP0 is the largest value of the type and OP1 is the
+     smallest.  */
+  if (known_eq (diff.offset, -1)
+      && code != NE_EXPR
+      && INTEGRAL_TYPE_P (op_type))
+    return (vect_not_equal_on_entry_p (loop_vinfo, op0,
+				       TYPE_MAX_VALUE (op_type))
+	    || vect_not_equal_on_entry_p (loop_vinfo, op1,
+					  TYPE_MIN_VALUE (op_type)));
+
+  return false;
+}
+
+/* Return true if the conditions guarding the loop of LOOP_VINFO or the
+   assumptions that it is versioned for prove that its NITERS isn't 0, which
+   means that computing it as NITERSM1 + 1 can't have overflowed.  */
+
+bool
+vect_niters_nonzero_p (loop_vec_info loop_vinfo)
+{
+  tree niters = LOOP_VINFO_NITERS (loop_vinfo);
+  tree type = TREE_TYPE (niters);
+
+  /* If NITERS is 1 under a condition that the guards don't rule out, then only
+     its other value has to be checked.  */
+  if (TREE_CODE (niters) == COND_EXPR)
+    {
+      if (integer_nonzerop (TREE_OPERAND (niters, 2)))
+	niters = TREE_OPERAND (niters, 1);
+      else if (integer_nonzerop (TREE_OPERAND (niters, 1)))
+	niters = TREE_OPERAND (niters, 2);
+    }
+
+  if (vect_known_on_entry_p (loop_vinfo,
+			     fold_build2 (NE_EXPR, boolean_type_node, niters,
+					  build_zero_cst (type))))
+    return true;
+
+  /* Folding NITERS can hide that it's the difference between the operands of a
+     guard, e.g., if the loop starts with an offset.  Compare the two as affine
+     combinations to find such a guard.  */
+  name_expansion_cache_t cache = NULL;
+  aff_tree neg_niters;
+  tree_to_aff_combination_expand (niters, type, &neg_niters, &cache);
+  aff_combination_scale (&neg_niters, -1);
+  bool nonzero_p = false;
+  unsigned int limit = 8;
+  for (basic_block bb = LOOP_VINFO_LOOP (loop_vinfo)->header;
+       !nonzero_p && limit != 0 && bb != ENTRY_BLOCK_PTR_FOR_FN (cfun);
+       bb = get_immediate_dominator (CDI_DOMINATORS, bb))
+    {
+      if (!single_pred_p (bb))
+	continue;
+      edge e = single_pred_edge (bb);
+      gcond *guard = safe_dyn_cast <gcond *> (*gsi_last_bb (e->src));
+      if (!guard)
+	continue;
+
+      tree_code code = gimple_cond_code (guard);
+      if (e->flags & EDGE_FALSE_VALUE)
+	code = invert_tree_comparison (code, false);
+      nonzero_p = vect_cond_niters_nonzero_p (loop_vinfo, code,
+					      gimple_cond_lhs (guard),
+					      gimple_cond_rhs (guard),
+					      &neg_niters, &cache, &limit);
+    }
+  free_affine_expand_cache (&cache);
+  return nonzero_p;
+}
+
 /* Function vect_do_peeling.
 
    Input:
@@ -3560,6 +3789,13 @@ vect_do_peeling (loop_vec_info loop_vinfo, tree niters, tree nitersm1,
   class loop *prolog = NULL, *epilog = NULL;
   class loop *first_loop = loop;
   bool irred_flag = loop_preheader_edge (loop)->flags & EDGE_IRREDUCIBLE_LOOP;
+
+  /* Find out if NITERS can be 0 at run time while the loop is still intact and
+     before the prolog code below rewrites NITERS.  */
+  bool niters_maybe_zero = (!uncounted_p
+			    && !niters_no_overflow
+			    && prolog_peeling < 0
+			    && !vect_niters_nonzero_p (loop_vinfo));
 
   /* SSA form needs to be up-to-date since we are going to manually
      update SSA form in slpeel_tree_duplicate_loop_to_edge_cfg and delete all
@@ -3788,13 +4024,23 @@ vect_do_peeling (loop_vec_info loop_vinfo, tree niters, tree nitersm1,
       niters = vect_build_loop_niters (loop_vinfo, &new_var_p);
       /* Without partial vectors, it's guaranteed that vector loop bound
 	 before vectorization is at least VF, so set range information for
-	 newly generated var.  */
+	 newly generated var.  The one exception is a NITERS that overflowed
+	 to 0 with a runtime prolog count of 0: nothing changes NITERS then,
+	 so it's still 0 and stands for the full range of the type.  Leaving
+	 0 out of the range when it can happen would let VRP replace the
+	 wrap-safe vector bound with NITERS / VF.  */
       if (new_var_p
 	  && !LOOP_VINFO_USING_PARTIAL_VECTORS_P (loop_vinfo))
 	{
-	  int_range<1> vr (type,
+	  int_range<2> vr (type,
 			   wi::to_wide (build_int_cst (type, lowest_vf)),
 			   wi::to_wide (TYPE_MAX_VALUE (type)));
+	  if (niters_maybe_zero)
+	    {
+	      int_range<1> zero;
+	      zero.set_zero (type);
+	      vr.union_ (zero);
+	    }
 	  set_range_info (niters, vr);
 	}
 
