@@ -3196,11 +3196,12 @@ vect_gen_vector_loop_niters (loop_vec_info loop_vinfo, tree niters,
 	    {
 	      int_range<1> vr (type,
 			       wi::one (TYPE_PRECISION (type)),
-			       wi::rshift (wi::max_value (TYPE_PRECISION (type),
-							  TYPE_SIGN (type))
-					   - (const_iv_increment - 1),
-					   floor_log2 (const_iv_increment),
-					   TYPE_SIGN (type))
+			       wi::div_trunc (wi::max_value
+					      (TYPE_PRECISION (type),
+					       TYPE_SIGN (type))
+					      - (const_iv_increment - 1),
+					      const_iv_increment,
+					      TYPE_SIGN (type))
 			       + 1);
 	      set_range_info (niters_vector, vr);
 	    }
