@@ -343,11 +343,12 @@ get_object_alignment_2 (tree exp, unsigned int *alignp,
   else if (TREE_CODE (exp) == STRING_CST)
     {
       /* STRING_CST are the only constant objects we allow to be not
-         wrapped inside a CONST_DECL.  */
+	 wrapped inside a CONST_DECL.  A target can align strings more than
+	 their type requires, and some only do so when they aren't optimizing
+	 for size.  All uses of a string in a unit share one copy, which the
+	 first function or initializer to need it places by its own options, so
+	 it isn't known here if the copy gets that alignment.  */
       align = TYPE_ALIGN (TREE_TYPE (exp));
-      if (CONSTANT_CLASS_P (exp))
-	align = targetm.constant_alignment (exp, align);
-
       known_alignment = true;
     }
 

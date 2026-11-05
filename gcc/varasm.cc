@@ -3496,6 +3496,15 @@ tree_descriptor_hasher::equal (constant_descriptor_tree *c1,
 {
   if (c1->hash != c2->hash)
     return false;
+
+  /* The same bytes can have different type alignments (e.g., "\0\0\0" and
+     L""), and the shared constant only gets the alignment of whichever one
+     came first.  Require equal alignments instead of just a sufficient one to
+     make a lookup independent of the table's probe order, since
+     compare_constant compares the addresses of constants through lookups.  */
+  if (TYPE_ALIGN (TREE_TYPE (c1->value)) != TYPE_ALIGN (TREE_TYPE (c2->value)))
+    return false;
+
   return compare_constant (c1->value, c2->value);
 }
 
