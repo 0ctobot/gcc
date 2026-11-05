@@ -369,7 +369,9 @@ clear_bytes_written_by (sbitmap live_bytes, gimple *stmt, ao_ref *ref)
       bool interposed;
       modref_summary *summary = get_modref_function_summary (call, &interposed);
 
-      if (summary && !interposed)
+      if (summary
+	  && !interposed
+	  && !call_reads_killed_ref_p (call, summary, ref))
 	for (auto kill : summary->kills)
 	  if (kill.get_ao_ref (as_a <gcall *> (stmt), &write))
 	    clear_live_bytes_for_ref (live_bytes, ref, &write);

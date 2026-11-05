@@ -3485,6 +3485,25 @@ store_kills_ref_p (tree base, poly_int64 offset, poly_int64 size,
 	  && known_subrange_p (ref_offset, ref->max_size, offset, size));
 }
 
+/* SUMMARY, the modref summary of the function that CALL calls, has a kill of
+   REF.  Return true if the summary also has a load that may read REF, even if
+   the points-to solution for what CALL uses says that CALL doesn't read it.
+
+   IPA points-to analysis runs before the late optimizations, which can turn
+   stores in the callee into a read-modify-write of more memory than the stores
+   wrote.  Store merging does that to bit-fields, and if-conversion to
+   conditional stores.  The late modref summary covers both halves of the
+   read-modify-write, while the points-to solution only knows the original
+   stores.  As such, trusting the kill would let the caller delete its own
+   stores to the memory that the callee preserves.  */
+
+bool
+call_reads_killed_ref_p (gcall *call, modref_summary *summary, ao_ref *ref)
+{
+  return (cfun->gimple_df->ipa_pta
+	  && modref_may_conflict (call, summary->loads, ref, true));
+}
+
 /* If STMT kills the memory reference REF return true, otherwise
    return false.  */
 
@@ -3628,6 +3647,8 @@ stmt_kills_ref_p (gimple *stmt, ao_ref *ref)
 		     earlier.  */
 		  if (ref_maybe_used_by_call_p_1 (as_a <gcall *> (stmt), ref,
 						  true)
+		      || call_reads_killed_ref_p (as_a <gcall *> (stmt),
+						  summary, ref)
 		      || !dbg_cnt (ipa_mod_ref))
 		    break;
 		  if (dump_file && (dump_flags & TDF_DETAILS))

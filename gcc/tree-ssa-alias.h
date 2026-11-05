@@ -143,6 +143,8 @@ extern bool call_may_clobber_ref_p (gcall *, tree, bool = true);
 extern bool call_may_clobber_ref_p_1 (gcall *, ao_ref *, bool = true);
 extern bool stmt_kills_ref_p (gimple *, tree);
 extern bool stmt_kills_ref_p (gimple *, ao_ref *);
+extern bool call_reads_killed_ref_p (gcall *, struct modref_summary *,
+				     ao_ref *);
 extern bool ref_can_have_store_data_races (tree);
 
 enum translate_flags
