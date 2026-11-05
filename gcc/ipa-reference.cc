@@ -206,6 +206,12 @@ ipa_reference_get_read_global (struct cgraph_node *fn)
   if (!opt_for_fn (current_function_decl, flag_ipa_reference))
     return NULL;
 
+  /* FN2 below is the resolver of an ifunc symbol, but a call to the symbol runs
+     the function that the resolver picked.  That one can be in this unit even
+     if the symbol has the leaf attribute.  */
+  if (fn->ifunc_on_alias_chain_p ())
+    return NULL;
+
   enum availability avail;
   struct cgraph_node *fn2 = fn->function_symbol (&avail);
   ipa_reference_optimization_summary_t info =
@@ -233,6 +239,10 @@ bitmap
 ipa_reference_get_written_global (struct cgraph_node *fn)
 {
   if (!opt_for_fn (current_function_decl, flag_ipa_reference))
+    return NULL;
+
+  /* See ipa_reference_get_read_global.  */
+  if (fn->ifunc_on_alias_chain_p ())
     return NULL;
 
   enum availability avail;
@@ -721,7 +731,10 @@ get_read_write_all_from_node (struct cgraph_node *node,
       if (avail <= AVAIL_INTERPOSABLE
 	  || (callee->analyzed && !opt_for_fn (callee->decl,
 					       flag_ipa_reference)))
-	read_write_all_from_decl (callee, read_all, write_all);
+	/* The resolver's flags don't describe a call through an ifunc symbol
+	   since the call runs something else.  */
+	read_write_all_from_decl (e->callee->ifunc_on_alias_chain_p ()
+				  ? e->callee : callee, read_all, write_all);
     }
 
   for (ie = node->indirect_calls;
