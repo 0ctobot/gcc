@@ -351,6 +351,11 @@ can_replace_by_local_alias (symtab_node *node)
   if (!TARGET_SUPPORTS_ALIASES)
     return false;
 
+  /* Check the availability of NODE itself rather than that of the symbol it
+     stands for.  They differ when NODE is a transparent alias with noipa.  */
+  if (node->get_availability () <= AVAIL_INTERPOSABLE)
+    return false;
+
   /* Weakrefs have a reason to be non-local.  Be sure we do not replace
      them.  */
   while (node->transparent_alias && node->definition && !node->weakref)
@@ -358,8 +363,7 @@ can_replace_by_local_alias (symtab_node *node)
   if (node->weakref)
     return false;
 
-  return (node->get_availability () > AVAIL_INTERPOSABLE
-	  && !decl_binds_to_current_def_p (node->decl)
+  return (!decl_binds_to_current_def_p (node->decl)
 	  && !node->can_be_discarded_p ());
 }
 
