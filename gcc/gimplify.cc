@@ -6247,6 +6247,36 @@ gimplify_compound_literal_expr (tree *expr_p, gimple_seq *pre_p,
   return GS_OK;
 }
 
+/* Return true if the initializer INIT holds data for a flexible array member.
+   The data usually goes past the end of the object's type, where a copy of the
+   object doesn't include it.  When the member is in a union, the data can also
+   fit in the type, but storing it separately isn't possible since the member's
+   type has no size.  */
+
+static bool
+ctor_flexible_array_data_p (tree init)
+{
+  /* A copied const object leaves a conversion to the unqualified type.  */
+  STRIP_USELESS_TYPE_CONVERSION (init);
+  if (TREE_CODE (init) != CONSTRUCTOR)
+    return false;
+
+  unsigned HOST_WIDE_INT ix;
+  tree index, value;
+  FOR_EACH_CONSTRUCTOR_ELT (CONSTRUCTOR_ELTS (init), ix, index, value)
+    if (index
+	&& TREE_CODE (index) == FIELD_DECL
+	&& TREE_CODE (TREE_TYPE (index)) == ARRAY_TYPE
+	&& !COMPLETE_TYPE_P (TREE_TYPE (index)))
+      {
+	if (TREE_CODE (value) != CONSTRUCTOR || CONSTRUCTOR_NELTS (value))
+	  return true;
+      }
+    else if (ctor_flexible_array_data_p (value))
+      return true;
+  return false;
+}
+
 /* Optimize embedded COMPOUND_LITERAL_EXPRs within a CONSTRUCTOR,
    return a new CONSTRUCTOR if something changed.  */
 
@@ -6804,14 +6834,17 @@ gimplify_modify_expr_rhs (tree *expr_p, tree *from_p, tree *to_p,
 	     field basis.  However, if the target is volatile and the type
 	     is aggregate and non-addressable, gimplify_init_constructor
 	     knows that it needs to ensure a single access to the target
-	     and it will return GS_OK only in this case.  */
+	     and it will return GS_OK only in this case.  The assignment
+	     must not store the data of a flexible array member since it copies
+	     the size of the type alone.  */
 	  if (TREE_READONLY (*from_p)
 	      && DECL_INITIAL (*from_p)
 	      && TREE_CODE (DECL_INITIAL (*from_p)) == CONSTRUCTOR
 	      && !TREE_THIS_VOLATILE (*from_p)
 	      && (!TREE_THIS_VOLATILE (*to_p)
 		  || (AGGREGATE_TYPE_P (TREE_TYPE (*to_p))
-		      && !TREE_ADDRESSABLE (TREE_TYPE (*to_p)))))
+		      && !TREE_ADDRESSABLE (TREE_TYPE (*to_p))))
+	      && !ctor_flexible_array_data_p (DECL_INITIAL (*from_p)))
 	    {
 	      tree old_from = *from_p;
 	      enum gimplify_status subret;
