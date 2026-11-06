@@ -77,7 +77,8 @@ static bool merge_object_sizes (struct object_size_info *, tree, tree);
 static bool plus_stmt_object_size (struct object_size_info *, tree, gimple *);
 static bool object_size_variable_offset_p (tree, bool = false);
 static bool object_size_may_step_back_p (tree);
-static bool object_size_step_returns_p (tree, tree, tree);
+static bool object_size_step_repeats_p (tree, tree);
+static bool object_size_step_returns_p (tree, tree);
 static bool object_size_offset_steps_back_p (tree);
 static bool cond_expr_object_size (struct object_size_info *, tree, gimple *);
 static void init_offset_limit (void);
@@ -118,6 +119,12 @@ static unsigned todo;
 /* Whether the object size pass running now is the early one, which sees a
    function's own statements before they're optimized.  */
 static bool object_sizes_early;
+
+/* Answers from object_size_step_repeats_p for the function at hand, by the SSA
+   name version of a step's result: which steps have an answer, and which of
+   those repeat.  */
+static bitmap step_repeats_known;
+static bitmap step_repeats;
 
 /* Return true if VAL represents an initial size for OBJECT_SIZE_TYPE.  */
 
@@ -2281,6 +2288,8 @@ plus_stmt_object_size (struct object_size_info *osi, tree var, gimple *stmt)
 	      collect_object_sizes_for (osi, op0);
 	      in_loop |= bitmap_bit_p (osi->reexamine, varno);
 	    }
+	  else
+	    in_loop = object_size_step_repeats_p (var, op0);
 
 	  bytes = object_sizes_get (osi, SSA_NAME_VERSION (op0));
 	  wholesize = object_sizes_get (osi, SSA_NAME_VERSION (op0), true);
@@ -2314,7 +2323,7 @@ plus_stmt_object_size (struct object_size_info *osi, tree var, gimple *stmt)
 	 only the whole object bounds such a pointer.  */
       bool back = (maxsub
 		   && !(object_size_type & OST_DYNAMIC)
-		   && object_size_step_returns_p (var, op0, op1));
+		   && object_size_step_returns_p (op0, op1));
 
       /* Folding can merge the way from one member to another with an index into
 	 the new member, as in container_of (h, struct msg, hdr)->body + n in an
@@ -2390,16 +2399,16 @@ plus_stmt_object_size (struct object_size_info *osi, tree var, gimple *stmt)
       /* A static non-constant offset that isn't negated is presumed to stay in
 	 the subobject unless its constant part leaves it, since a static
 	 maximum subobject size would be of no use for such pointers otherwise.
-	 The same goes for a static pointer stepped in a loop, whose sizes only
+	 The same goes for a step that repeats in a loop, since its sizes only
 	 settle at the fixed point.  Anything else may leave the subobject
-	 downward, or in either direction when the offset may be folded, which
-	 includes a folded offset applied after such a loop.  */
+	 downward, or in either direction when the offset may be folded.  That
+	 includes a constant offset from a pointer that a loop has stepped or
+	 selected, which has to be looked at in every pass since the pointer's
+	 sizes may only be complete in a later one.  */
       else if (maxsub
 	       && (!pos_offset || folded)
 	       && ((object_size_type & OST_DYNAMIC)
-		   || (TREE_CODE (coff) == INTEGER_CST
-		       && osi->pass == 0
-		       && (!reexamine || (folded && !in_loop))))
+		   || (TREE_CODE (coff) == INTEGER_CST && !in_loop))
 	       && size_outside_subobject (object_size_type, op0, coff, folded,
 					  &bytes, &wholesize, &encoded))
 	{
@@ -3024,6 +3033,7 @@ check_for_plus_in_loops (struct object_size_info *osi, tree var)
 enum object_size_chain_query
 {
   CHAIN_MAY_STEP_BACK,
+  CHAIN_REPEATS,
   CHAIN_END
 };
 
@@ -3079,6 +3089,9 @@ init_object_sizes (void)
   closed_starts = BITMAP_ALLOC (NULL);
   looping_starts = BITMAP_ALLOC (NULL);
 
+  step_repeats_known = BITMAP_ALLOC (NULL);
+  step_repeats = BITMAP_ALLOC (NULL);
+
   init_offset_limit ();
 
   for (int i = 0; i < CHAIN_END; i++)
@@ -3111,6 +3124,9 @@ fini_object_sizes (void)
   BITMAP_FREE (open_starts);
   BITMAP_FREE (closed_starts);
   BITMAP_FREE (looping_starts);
+
+  BITMAP_FREE (step_repeats_known);
+  BITMAP_FREE (step_repeats);
 }
 
 /* Dummy valueize function.  */
@@ -3251,35 +3267,73 @@ object_size_variable_offset_p (tree ptr, bool negative)
 }
 
 /* Return true if the step that gives LHS from BASE repeats, i.e., BASE is
-   computed from LHS.  */
+   computed from LHS.  This walks the chain behind LHS, and the chain's other
+   helpers ask this of each step of the chain for every step of the chain, which
+   is too slow on a long chain unless each step is only walked once.  */
 
 static bool
 object_size_step_repeats_p (tree lhs, tree base)
 {
-  return object_size_walk_steps (base, [lhs] (tree res, tree, tree)
+  unsigned int version = SSA_NAME_VERSION (lhs);
+
+  if (!bitmap_set_bit (step_repeats_known, version))
+    return bitmap_bit_p (step_repeats, version);
+
+  bool repeats = object_size_walk_steps (base, [lhs] (tree res, tree, tree)
     {
       return res == lhs;
     }, true);
+
+  if (repeats)
+    bitmap_set_bit (step_repeats, version);
+
+  return repeats;
+}
+
+/* Return true if a step in the chain of definitions of PTR repeats.  */
+
+static bool
+object_size_chain_repeats_1 (tree ptr)
+{
+  return object_size_walk_steps (ptr, [] (tree lhs, tree base, tree)
+    {
+      return object_size_step_repeats_p (lhs, base);
+    }, true);
+}
+
+/* Return object_size_chain_repeats_1 (PTR), asking it once for each SSA
+   name.  */
+
+static bool
+object_size_chain_repeats_p (tree ptr)
+{
+  return object_size_chain_memo (CHAIN_REPEATS, ptr,
+				 object_size_chain_repeats_1);
 }
 
 /* Return true if PTR may be below where its chain of definitions started by an
    amount that nothing in the chain pins down, due to a non-constant offset that
-   may be negative or a negative constant that repeats on a cycle.  A chain of
-   exact constants doesn't count, since its maximum follows the pointer step by
-   step.  A non-constant offset that can't be negative, such as a zero-extended
-   unsigned index, doesn't count either, since it only ever moves the pointer
-   forward.  */
+   may be negative or a negative constant in a chain that also has a step
+   repeating on a cycle.  A chain of exact constants doesn't count, since its
+   maximum follows the pointer step by step, but a cycle makes the maximum stand
+   for the pointer before the cycle's first step only.  A non-constant offset
+   that can't be negative, such as a zero-extended unsigned index, doesn't count
+   either, since it only ever moves the pointer forward.  */
 
 static bool
 object_size_may_step_back_1 (tree ptr)
 {
-  return object_size_walk_steps (ptr, [] (tree lhs, tree base, tree off)
-    {
-      if (TREE_CODE (off) != INTEGER_CST)
-	return object_size_offset_steps_back_p (off);
-      return (object_size_negative_offset_p (off)
-	      && object_size_step_repeats_p (lhs, base));
-    }, true);
+  bool negative = false;
+
+  if (object_size_walk_steps (ptr, [&negative] (tree, tree, tree off)
+	{
+	  negative |= object_size_negative_offset_p (off);
+	  return (TREE_CODE (off) != INTEGER_CST
+		  && object_size_offset_steps_back_p (off));
+	}, true))
+    return true;
+
+  return negative && object_size_chain_repeats_p (ptr);
 }
 
 /* Return object_size_may_step_back_1 (PTR), asking it once for each SSA
@@ -3635,13 +3689,13 @@ object_size_negated_offset_p (tree off)
    back from below its subobject, or that may be there still.  */
 
 static bool
-object_size_step_returns_p (tree lhs, tree base, tree off)
+object_size_step_returns_p (tree base, tree off)
 {
   if (TREE_CODE (off) != INTEGER_CST)
     return object_size_negated_offset_p (off);
 
   if (object_size_negative_offset_p (off))
-    return object_size_step_repeats_p (lhs, base);
+    return object_size_chain_repeats_p (base);
 
   return object_size_may_step_back_p (base);
 }
