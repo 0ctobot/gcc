@@ -1353,11 +1353,14 @@ strdup_object_size (const gcall *call, int object_size_type, bool is_strndup)
 	}
 
       /* For maximum estimate, our next best guess is the object size of the
-	 source.  */
+	 source.  The duplicate is a new object with no subobjects of its own,
+	 and we don't assume the string ends within a member of SRC's object,
+	 so a member of that object doesn't limit the duplicate.  */
       if (size_unknown_p (sz, object_size_type)
 	  && !(object_size_type & OST_MINIMUM))
 	{
-	  compute_builtin_object_size (src, object_size_type, &sz);
+	  compute_builtin_object_size (src, object_size_type & ~OST_SUBOBJECT,
+				       &sz);
 	  src_object_size_p = !size_unknown_p (sz, object_size_type);
 	}
     }
