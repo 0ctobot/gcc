@@ -6277,6 +6277,46 @@ ctor_flexible_array_data_p (tree init)
   return false;
 }
 
+/* Return true if a copy of the first ROOM bytes of the object that INIT
+   initializes includes data for a flexible array member.  Set *PAST_ELT_P if
+   the data in an array element goes past the end of the element.  It isn't a
+   part of the element then, and INIT can't be copied from memory as a whole
+   since the data overlaps what follows the element.  */
+
+static bool
+ctor_copied_flexible_array_data_p (tree init, tree room, bool *past_elt_p)
+{
+  STRIP_USELESS_TYPE_CONVERSION (init);
+  if (!ctor_flexible_array_data_p (init))
+    return false;
+
+  bool copied_p = false;
+  unsigned HOST_WIDE_INT ix;
+  tree index, value;
+  FOR_EACH_CONSTRUCTOR_ELT (CONSTRUCTOR_ELTS (init), ix, index, value)
+    if (index && TREE_CODE (index) == FIELD_DECL)
+      {
+	tree field_room = size_binop (MINUS_EXPR, room, byte_position (index));
+	if (TREE_CODE (TREE_TYPE (index)) == ARRAY_TYPE
+	    && !COMPLETE_TYPE_P (TREE_TYPE (index)))
+	  copied_p |= !integer_zerop (field_room);
+	else
+	  copied_p |= ctor_copied_flexible_array_data_p (value, field_room,
+							 past_elt_p);
+      }
+    else
+      {
+	tree size = TYPE_SIZE_UNIT (TREE_TYPE (value));
+	tree end = flexible_array_data_end (value);
+	if (end && tree_int_cst_lt (size, end))
+	  *past_elt_p = true;
+	else
+	  copied_p |= ctor_copied_flexible_array_data_p (value, size,
+							 past_elt_p);
+      }
+  return copied_p;
+}
+
 /* Optimize embedded COMPOUND_LITERAL_EXPRs within a CONSTRUCTOR,
    return a new CONSTRUCTOR if something changed.  */
 
@@ -6512,10 +6552,19 @@ gimplify_init_constructor (tree *expr_p, gimple_seq *pre_p, gimple_seq *post_p,
 	   individual element initialization.  Also don't do this for small
 	   all-zero initializers (which aren't big enough to merit
 	   clearing), and don't try to make bitwise copies of
-	   TREE_ADDRESSABLE types.  */
+	   TREE_ADDRESSABLE types.  The data of a flexible array member needs
+	   the copy if any of it is inside of the object since the member has
+	   no size.  */
+	bool past_elt_p = false;
+	const bool flexarray_data_p
+	  = (valid_const_initializer
+	     && ctor_copied_flexible_array_data_p (ctor, TYPE_SIZE_UNIT (type),
+						   &past_elt_p)
+	     && !past_elt_p);
 	if (valid_const_initializer
-	    && !complete_p.sparse
-	    && !(cleared || num_nonzero_elements == 0)
+	    && (flexarray_data_p
+		|| (!complete_p.sparse
+		    && !(cleared || num_nonzero_elements == 0)))
 	    && !TREE_ADDRESSABLE (type))
 	  {
 	    HOST_WIDE_INT size = int_size_in_bytes (type);
@@ -6542,16 +6591,17 @@ gimplify_init_constructor (tree *expr_p, gimple_seq *pre_p, gimple_seq *post_p,
 	       each individual move a sub-unit move on average, or if it
 	       is so large as to make individual moves inefficient.  */
 	    if (size > 0
-		&& num_nonzero_elements > 1
-		/* For ctors that have many repeated nonzero elements
-		   represented through RANGE_EXPRs, prefer initializing
-		   those through runtime loops over copies of large amounts
-		   of data from readonly data section.  */
-		&& (num_unique_nonzero_elements
-		    > num_nonzero_elements / unique_nonzero_ratio
-		    || size <= min_unique_size)
-		&& (size < num_nonzero_elements
-		    || !can_move_by_pieces (size, align)))
+		&& (flexarray_data_p
+		    || (num_nonzero_elements > 1
+			/* For ctors that have many repeated nonzero elements
+			   represented through RANGE_EXPRs, prefer initializing
+			   those through runtime loops over copies of large
+			   amounts of data from readonly data section.  */
+			&& (num_unique_nonzero_elements
+			    > num_nonzero_elements / unique_nonzero_ratio
+			    || size <= min_unique_size)
+			&& (size < num_nonzero_elements
+			    || !can_move_by_pieces (size, align)))))
 	      {
 		if (notify_temp_creation)
 		  return GS_ERROR;
