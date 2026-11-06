@@ -5622,11 +5622,10 @@ add_flexible_array_elts_to_size (tree decl, tree init)
 	   && TYPE_INCLUDES_FLEXARRAY (TREE_TYPE (decl)))
     {
       /* A string can also initialize the flexible array member of a struct or
-	 union nested at the end of the DECL.  Make the DECL big enough for
-	 it.  */
+	 union nested at the end of the DECL, and the last element of copied
+	 data can go past the end.  Make the DECL big enough for them.  */
       tree end;
-      tree data = init_flexible_array_data (init, &end);
-      if (data && TREE_CODE (data) == STRING_CST)
+      if (init_flexible_array_data (init, &end) && end)
 	{
 	  DECL_SIZE_UNIT (decl)
 	    = size_binop (MAX_EXPR, DECL_SIZE_UNIT (decl), end);

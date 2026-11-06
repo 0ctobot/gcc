@@ -6118,6 +6118,15 @@ gimplify_init_ctor_eval (tree object, vec<constructor_elt, va_gc> *elts,
 			 unshare_expr (object), purpose, NULL_TREE);
 	}
 
+      /* The data of a flexible array member can be a string for any type of
+	 element.  The member has no size, so store the string as an object of
+	 the string's type.  */
+      if (TREE_CODE (value) == STRING_CST
+	  && TREE_CODE (TREE_TYPE (cref)) == ARRAY_TYPE
+	  && !COMPLETE_TYPE_P (TREE_TYPE (cref)))
+	cref = build2 (MEM_REF, TREE_TYPE (value), build_fold_addr_expr (cref),
+		       build_int_cst (ptr_type_node, 0));
+
       if (TREE_CODE (value) == CONSTRUCTOR
 	  && TREE_CODE (TREE_TYPE (value)) != VECTOR_TYPE)
 	gimplify_init_ctor_eval (cref, CONSTRUCTOR_ELTS (value),

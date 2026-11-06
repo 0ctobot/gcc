@@ -124,6 +124,8 @@ static char *print_spelling (char *);
 static void warning_init (location_t, int, const char *);
 static tree digest_init (location_t, tree, tree, tree, tree, bool, bool, bool,
 			 bool, bool, bool);
+static tree strip_init_conversions (tree);
+static tree init_drop_copied_flexible_elts (tree, tree = NULL_TREE);
 static void output_init_element (location_t, tree, tree, bool, tree, tree, bool,
 				 bool, struct obstack *);
 static void output_pending_init_elements (int, struct obstack *);
@@ -10249,6 +10251,20 @@ digest_init (location_t init_loc, tree decl, tree type, tree init,
 	  inside_init = DECL_INITIAL (decl);
 	}
 
+      /* Folding a read of a const object leaves its initializer here, which
+	 can hold more data for a flexible array member than a copy of the
+	 object does.  When there's such data, also drop the conversion around
+	 the initializer.  Otherwise, decl_constant_value_1 doesn't recognize
+	 the CONSTRUCTOR and puts it in place of a read of the new object, where
+	 a temporary would have to be initialized with the data.  */
+      if (code == RECORD_TYPE || code == UNION_TYPE)
+	{
+	  tree ctor = strip_init_conversions (inside_init);
+	  tree end;
+	  if (init_flexible_array_data (ctor, &end))
+	    inside_init = init_drop_copied_flexible_elts (ctor);
+	}
+
       if (code == ARRAY_TYPE && TREE_CODE (inside_init) != STRING_CST
 	  && TREE_CODE (inside_init) != CONSTRUCTOR)
 	{
@@ -10977,34 +10993,140 @@ build_init_element_ref (tree base, tree index)
   return ref;
 }
 
-/* Return CTOR, the initializer of an object being copied into a subobject,
-   without the data of any flexible array member.  A copy of a struct doesn't
-   include that member, and nothing reserves room for its data in the object
-   holding the copy.  Finishing the definition of an object completes the array
-   type of that data, which tells it apart from the data of a compound literal
-   that stands in for a brace-enclosed list and keeps it.  CTOR can be the
-   DECL_INITIAL of the object, so copy CTOR rather than change it.  */
+/* Return the first ROOM bytes of DATA, the data of a flexible array member, as
+   a string, or NULL_TREE if they aren't all known, e.g., because of an address
+   or the reverse storage order.  */
 
 static tree
-init_drop_copied_flexible_elts (tree ctor)
+init_flexible_data_bytes (tree data, tree room)
 {
+  /* A string can't be longer than that.  */
+  if (compare_tree_int (room, INT_MAX) >= 0)
+    return NULL_TREE;
+
+  int len = tree_to_shwi (room);
+  tree str = build_string (len);
+  unsigned char *bytes
+    = (unsigned char *) const_cast<char *> (TREE_STRING_POINTER (str));
+  if (native_encode_initializer (data, bytes, len, 0) != len)
+    return NULL_TREE;
+
+  TREE_TYPE (str) = build_array_type_nelts (char_type_node, len);
+  return str;
+}
+
+/* Return the first ROOM bytes of DATA, the data of a flexible array member, or
+   NULL_TREE if there's nothing in them.  When they end inside of an element and
+   aren't all known, keep the whole element.  */
+
+static tree
+init_cut_flexible_data (tree data, tree room)
+{
+  if (integer_zerop (room))
+    return NULL_TREE;
+  if (TREE_CODE (data) == STRING_CST)
+    return init_flexible_data_bytes (data, room);
+
+  tree type = TREE_TYPE (TREE_TYPE (data));
+  tree nelts = size_binop (TRUNC_DIV_EXPR, room, TYPE_SIZE_UNIT (type));
+  tree end = size_binop (CEIL_DIV_EXPR, room, TYPE_SIZE_UNIT (type));
+  vec<constructor_elt, va_gc> *elts = NULL;
+  unsigned HOST_WIDE_INT i;
+  tree index, val;
+  FOR_EACH_CONSTRUCTOR_ELT (CONSTRUCTOR_ELTS (data), i, index, val)
+    {
+      tree first = index, last = index;
+      if (TREE_CODE (index) == RANGE_EXPR)
+	{
+	  first = TREE_OPERAND (index, 0);
+	  last = TREE_OPERAND (index, 1);
+	}
+      else if (TREE_CODE (val) == RAW_DATA_CST)
+	last = size_binop (PLUS_EXPR, index,
+			   bitsize_int (RAW_DATA_LENGTH (val) - 1));
+      if (!tree_int_cst_lt (first, end))
+	continue;
+      if (!tree_int_cst_lt (last, nelts))
+	{
+	  if (initializer_zerop (val))
+	    continue;
+	  if (TREE_CODE (val) == RAW_DATA_CST
+	      || !tree_int_cst_equal (nelts, end))
+	    {
+	      if (tree str = init_flexible_data_bytes (data, room))
+		return str;
+	      nelts = end;
+	    }
+	  if (TREE_CODE (index) == RANGE_EXPR)
+	    index = build2 (RANGE_EXPR, sizetype, first,
+			    size_binop (MINUS_EXPR, nelts, size_one_node));
+	}
+      CONSTRUCTOR_APPEND_ELT (elts, index, val);
+    }
+  if (!elts)
+    return NULL_TREE;
+
+  tree cut_type = build_array_type_nelts (type, tree_to_uhwi (nelts));
+  if (TYPE_REVERSE_STORAGE_ORDER (TREE_TYPE (data)))
+    {
+      cut_type = build_distinct_type_copy (cut_type);
+      TYPE_REVERSE_STORAGE_ORDER (cut_type) = 1;
+    }
+  return build_constructor (cut_type, elts);
+}
+
+/* Return CTOR, the initializer of an object being copied into another object,
+   without the part of a flexible array member's data that goes past the end of
+   the copy.  A copy doesn't include that part, and nothing reserves room for it
+   in the object holding the copy.  The part in front of the end is a part of
+   the copy, e.g., in a union with a bigger member.  ROOM is the number of bytes
+   from the start of CTOR's object to the end of the copy, which is the size of
+   CTOR's type if ROOM is NULL_TREE.  Finishing the definition of an object
+   completes the array type of the data, which tells it apart from the data of
+   a compound literal that stands in for a brace-enclosed list and keeps it.
+   CTOR can be the DECL_INITIAL of the object, so copy CTOR rather than change
+   it.  An element that's an address can still go past the end.  */
+
+static tree
+init_drop_copied_flexible_elts (tree ctor, tree room)
+{
+  if (!room)
+    room = TYPE_SIZE_UNIT (TREE_TYPE (ctor));
+
   tree ret = ctor;
   for (unsigned i = 0; i < CONSTRUCTOR_NELTS (ret); i++)
     {
       constructor_elt *elt = CONSTRUCTOR_ELT (ret, i);
       tree val = elt->value;
-      bool drop = (elt->index
-		   && TREE_CODE (elt->index) == FIELD_DECL
-		   && flexible_array_member_type_p (TREE_TYPE (elt->index))
-		   && !flexible_array_member_type_p (TREE_TYPE (val)));
+      tree field = elt->index;
+      if (field && TREE_CODE (field) != FIELD_DECL)
+	field = NULL_TREE;
+      const bool data_p = (field
+			   && flexible_array_member_type_p (TREE_TYPE (field))
+			   && COMPLETE_TYPE_P (TREE_TYPE (val)));
       tree inner = strip_init_conversions (val);
-      if (!drop && TREE_CODE (inner) == CONSTRUCTOR)
+      tree end;
+      /* Don't compute the room for each of the values that hold no data.  */
+      if (!data_p && !init_flexible_array_data (inner, &end))
+	continue;
+
+      tree inner_room = NULL_TREE;
+      if (field)
+	inner_room = size_binop (MINUS_EXPR, room, byte_position (field));
+      bool cut_p = false;
+      if (data_p
+	  && tree_int_cst_lt (inner_room, TYPE_SIZE_UNIT (TREE_TYPE (val))))
 	{
-	  tree stripped = init_drop_copied_flexible_elts (inner);
+	  val = init_cut_flexible_data (inner, inner_room);
+	  cut_p = true;
+	}
+      else if (TREE_CODE (inner) == CONSTRUCTOR)
+	{
+	  tree stripped = init_drop_copied_flexible_elts (inner, inner_room);
 	  if (stripped != inner)
 	    val = stripped;
 	}
-      if (!drop && val == elt->value)
+      if (val == elt->value)
 	continue;
 
       if (ret == ctor)
@@ -11012,10 +11134,14 @@ init_drop_copied_flexible_elts (tree ctor)
 	  ret = copy_node (ctor);
 	  CONSTRUCTOR_ELTS (ret) = vec_safe_copy (CONSTRUCTOR_ELTS (ctor));
 	}
-      if (drop)
-	CONSTRUCTOR_ELTS (ret)->ordered_remove (i--);
-      else
+      /* VAL has nothing for zeros at the end of the part that's kept.  Clear
+	 the padding of an automatic object, which these bytes look like.  */
+      if (cut_p && !integer_zerop (inner_room))
+	CONSTRUCTOR_ZERO_PADDING_BITS (ret) = 1;
+      if (val)
 	CONSTRUCTOR_ELT (ret, i)->value = val;
+      else
+	CONSTRUCTOR_ELTS (ret)->ordered_remove (i--);
     }
   return ret;
 }
@@ -11233,18 +11359,26 @@ whole_init_as_constructor (tree value)
      object to that list.  That includes a union member or element of such an
      object named in the initializer itself, as in { .u = h0c.u, .u.s.hi = 1 }
      or { .u = ua[1], .u.s.hi = 1 }, which a static initializer folds to the
-     element in the list as well.  */
+     element in the list as well.
+
+     The list can hold the data of a flexible array member, which an automatic
+     object can't be initialized with.  It only tells which member to read in
+     that case too.  */
   tree list = NULL_TREE;
   if (code == UNION_TYPE && TREE_CODE (inner) != CONSTRUCTOR)
     {
       tree init = init_literal_braced_list (inner);
-      if (init && TREE_CODE (inner) == COMPOUND_LITERAL_EXPR)
+      tree end;
+      bool data_p = (init
+		     && !require_constant_value
+		     && init_flexible_array_data (init, &end));
+      if (init && !data_p && TREE_CODE (inner) == COMPOUND_LITERAL_EXPR)
 	inner = init;
       else if (init
 	       && (TYPE_MAIN_VARIANT (TREE_TYPE (init))
 		   == TYPE_MAIN_VARIANT (constructor_type)))
 	{
-	  if (TREE_SIDE_EFFECTS (init))
+	  if (TREE_SIDE_EFFECTS (init) || data_p)
 	    list = init;
 	  else
 	    inner = init;
@@ -11537,7 +11671,11 @@ push_init_level (location_t loc, int implicit,
 	constructor_index = bitsize_zero_node;
 
       constructor_unfilled_index = constructor_index;
-      if (value && TREE_CODE (value) == STRING_CST)
+      /* The data of a flexible array member that was cut inside of an element
+	 is a string as well, no matter what type the elements have.
+	 pop_init_level reports an error for such a member.  */
+      if (value && TREE_CODE (value) == STRING_CST
+	  && INTEGRAL_TYPE_P (TREE_TYPE (constructor_type)))
 	{
 	  /* We need to split the char/wchar array into individual
 	     characters, so that we don't have to special case it
@@ -12669,8 +12807,9 @@ find_init_member (tree field, struct obstack * braced_init_obstack)
 /* Return the data that INIT, the initializer of a struct or union, holds for a
    flexible array member, or NULL_TREE if there's none.  When several members
    have data, return the data of the last one.  It ends last too, since data in
-   front of another member has to fit there.  If the data is a string, set *END
-   to the offset of its end from the start of the struct or union.  */
+   front of another member has to fit there.  Set *END to the offset of the
+   data's end from the start of the struct or union, or to NULL_TREE if the size
+   of the data isn't known yet.  */
 
 tree
 init_flexible_array_data (tree init, tree *end)
@@ -12692,14 +12831,14 @@ init_flexible_array_data (tree init, tree *end)
 	    data = val;
 	  if (data && TREE_CODE (data) == STRING_CST)
 	    *end = size_int (TREE_STRING_LENGTH (data));
+	  else if (data)
+	    *end = TYPE_SIZE_UNIT (TREE_TYPE (data));
 	}
       else
 	data = init_flexible_array_data (val, end);
       if (data)
 	{
-	  if (TREE_CODE (data) == STRING_CST
-	      && field
-	      && TREE_CODE (field) == FIELD_DECL)
+	  if (*end && field && TREE_CODE (field) == FIELD_DECL)
 	    *end = size_binop (PLUS_EXPR, byte_position (field), *end);
 	  return data;
 	}
@@ -12707,32 +12846,36 @@ init_flexible_array_data (tree init, tree *end)
   return NULL_TREE;
 }
 
-/* Return true if INIT, which initializes a nested struct or union, holds a
-   string for a flexible array member that can't stay there.  TYPE is the type
-   of the struct or union.  FIELD is the member that INIT initializes, or
-   NULL_TREE if that's an array element.  pop_init_level rejects nested data in
-   braces, but a string doesn't get there.  */
+/* Return true if INIT, which initializes a nested struct or union, holds data
+   for a flexible array member that can't stay there.  TYPE is the type of the
+   struct or union.  FIELD is the member that INIT initializes, or NULL_TREE if
+   that's an array element.  */
 
 static bool
 invalid_flexible_array_data_p (tree type, tree field, tree init)
 {
   tree end;
   tree data = init_flexible_array_data (init, &end);
-  if (!data || TREE_CODE (data) != STRING_CST)
+  /* pop_init_level rejects nested data in braces, whose size isn't known yet.
+     Data with a complete type is part of a copied object.  */
+  if (!data || !end)
     return false;
 
-  /* At the end of the object the string can have any size since the object gets
-     the room for it.  In front of another member it has to fit, as it can in a
-     big enough union.  The same goes for each element of an array, which has a
-     fixed size.  */
+  /* A string doesn't get to pop_init_level.  At the end of the object it can
+     have any size since the object gets the room for it.  In front of another
+     member it has to fit, as it can in a big enough union.  The same goes for
+     each element of an array, which has a fixed size.  The data of a copied
+     object always has to fit, but it's too long if its end is inside of an
+     element that can't be cut.  */
   tree room = TYPE_SIZE_UNIT (type);
   if (field)
     {
       tree next = DECL_CHAIN (field);
-      if (!next || TREE_CODE (DECL_CONTEXT (field)) != RECORD_TYPE)
+      if (next && TREE_CODE (DECL_CONTEXT (field)) == RECORD_TYPE)
+	room = size_binop (MINUS_EXPR, byte_position (next),
+			   byte_position (field));
+      else if (TREE_CODE (data) == STRING_CST)
 	return false;
-      room = size_binop (MINUS_EXPR, byte_position (next),
-			 byte_position (field));
     }
   return (TREE_CODE (room) != INTEGER_CST
 	  || TREE_CODE (end) != INTEGER_CST
@@ -12774,7 +12917,10 @@ output_init_element (location_t loc, tree value, tree origtype,
     }
 
   bool split_ref = init_split_ref_p (value);
-  if (TREE_CODE (TREE_TYPE (value)) == ARRAY_TYPE
+  /* A pending string for an array of another type is the cut data of a copied
+     flexible array member.  */
+  if (pending
+      && TREE_CODE (TREE_TYPE (value)) == ARRAY_TYPE
       && (TREE_CODE (value) == STRING_CST
 	  || TREE_CODE (value) == COMPOUND_LITERAL_EXPR)
       && !(TREE_CODE (value) == STRING_CST
