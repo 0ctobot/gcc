@@ -12457,7 +12457,7 @@ vectorizable_condition (vec_info *vinfo,
 	masks_p = true;
       else
 	{
-	  scalar_cond_masked_key cond (cond_expr, 1);
+	  scalar_cond_masked_key cond (cond_expr, vec_num);
 	  if (loop_vinfo->scalar_cond_masked_set.contains (cond))
 	    masks_p = true;
 	  else
