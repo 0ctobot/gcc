@@ -12446,6 +12446,8 @@ fold_binary_loc (location_t loc, enum tree_code code, tree type,
 
 	  if (fndecl
 	      && fndecl_built_in_p (fndecl, BUILT_IN_STRLEN)
+	      && !noreturn_call_of_returning_builtin_p
+		    (fndecl, TREE_TYPE (TREE_TYPE (CALL_EXPR_FN (arg0))))
 	      && call_expr_nargs (arg0) == 1
 	      && (TREE_CODE (TREE_TYPE (CALL_EXPR_ARG (arg0, 0)))
 		  == POINTER_TYPE))

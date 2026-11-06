@@ -9053,6 +9053,10 @@ tree_builtin_call_types_compatible_p (const_tree call, tree fndecl)
 {
   gcc_checking_assert (DECL_BUILT_IN_CLASS (fndecl) != NOT_BUILT_IN);
 
+  if (noreturn_call_of_returning_builtin_p
+	(fndecl, TREE_TYPE (TREE_TYPE (CALL_EXPR_FN (call)))))
+    return false;
+
   if (DECL_BUILT_IN_CLASS (fndecl) == BUILT_IN_NORMAL)
     if (tree decl = builtin_decl_explicit (DECL_FUNCTION_CODE (fndecl)))
       fndecl = decl;

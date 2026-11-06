@@ -5904,10 +5904,16 @@ gimplify_call_expr (tree *expr_p, gimple_seq *pre_p, fallback_t fallback)
       ret = GS_ERROR;
     }
 
-  /* Try this again in case gimplification exposed something.  */
+  /* Try this again in case gimplification exposed something.  Gimplifying
+     CALL_EXPR_FN can strip a conversion to a noreturn function type, so
+     fold_call_expr can't tell anymore that such a call mustn't be folded.  */
   if (ret != GS_ERROR)
     {
-      tree new_tree = fold_call_expr (input_location, *expr_p, !want_value);
+      tree new_tree = NULL_TREE;
+      if (!fndecl
+	  || !noreturn_call_of_returning_builtin_p (fndecl,
+						    TREE_TYPE (fnptrtype)))
+	new_tree = fold_call_expr (input_location, *expr_p, !want_value);
 
       if (new_tree && new_tree != *expr_p)
 	{
