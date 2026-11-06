@@ -42,6 +42,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "gimple-range.h"
 #include "cfgloop.h"
 #include "tree-data-ref.h"
+#include "tree-ssa-loop-ivopts.h"
 
 struct object_size_info
 {
@@ -66,7 +67,6 @@ struct GTY(()) object_size
 };
 
 static tree compute_object_offset (tree, const_tree);
-static bool object_size_negative_offset_p (tree);
 static bool addr_object_size (struct object_size_info *,
 			      const_tree, int, tree *, tree *t = NULL,
 			      tree * = NULL);
@@ -78,6 +78,9 @@ static void expr_object_size (struct object_size_info *, tree, tree);
 static bool merge_object_sizes (struct object_size_info *, tree, tree);
 static bool plus_stmt_object_size (struct object_size_info *, tree, gimple *);
 static bool object_size_variable_offset_p (tree, bool = false);
+static bool object_size_unfolded_step_p (tree);
+static bool object_size_negative_offset_p (tree);
+static bool object_size_negative_constant_p (tree);
 static bool object_size_may_step_back_p (tree);
 static bool object_size_step_repeats_p (tree, tree);
 static bool object_size_step_returns_p (tree, tree, tree);
@@ -2175,8 +2178,9 @@ gimplify_size_expressions (object_size_info *osi)
       gimple *stmt = SSA_NAME_DEF_STMT (ssa_name (i));
       enum gimple_code code = gimple_code (stmt);
 
-      /* PHI nodes need special attention.  */
-      if (code == GIMPLE_PHI)
+      /* PHI nodes need special attention, unless the size of what they merge
+	 comes from how far it is from a single pointer.  */
+      if (code == GIMPLE_PHI && TREE_CODE (osize.size) == TREE_VEC)
 	emit_phi_nodes (stmt, osize.size, osize.wholesize, osize.encoded);
       else
 	{
@@ -2199,6 +2203,8 @@ gimplify_size_expressions (object_size_info *osi)
 	      gimple_stmt_iterator gsi;
 	      if (code == GIMPLE_NOP)
 		gsi = gsi_start_bb (single_succ (ENTRY_BLOCK_PTR_FOR_FN (cfun)));
+	      else if (code == GIMPLE_PHI)
+		gsi = gsi_after_labels (gimple_bb (stmt));
 	      else
 		gsi = gsi_for_stmt (stmt);
 
@@ -2555,39 +2561,59 @@ merge_object_sizes (struct object_size_info *osi, tree dest, tree orig)
 }
 
 
-/* Return true if the offset OP1 from OP0 in STMT may come from several pointer
-   steps folded together, e.g., Linux's container_of, a member access and a step
-   turned into a single positive offset.  Such an offset can look like it leaves
-   a subobject when none of the steps in the source do.  The early pass runs
-   before a function's own statements are optimized, so only a statement from an
-   inlined function can be folded by then, since the inlined body already went
-   through the optimizations of its own function.  Any statement can be folded
-   after that, but a function's own statement only counts when the early pass
-   capped its size with the estimate from before the folding.
-   __builtin_dynamic_object_size gets no such cap with a non-constant offset,
-   and a cap from before the folding is of no use to it when OP0 may be one of
-   several pointers, since the size depends on the pointer in use at run time.
-   Offsets in these cases have to be taken at face value in order to catch one
-   that really leaves the subobject.  */
+/* Return true if BLOCK is in the body of an inlined function.  */
 
 static bool
-object_size_offset_folded_p (int object_size_type, gimple *stmt, tree op0,
-			     tree op1)
+object_size_inlined_block_p (tree block)
 {
-  if (!object_sizes_early
-      && (!(object_size_type & OST_DYNAMIC)
-	  || (TREE_CODE (op1) == INTEGER_CST
-	      && !object_size_merged_p (op0)
-	      && !object_size_variable_offset_p (op0))))
-    return true;
-
-  for (tree block = gimple_block (stmt);
-       block && TREE_CODE (block) == BLOCK;
+  for (; block && TREE_CODE (block) == BLOCK;
        block = BLOCK_SUPERCONTEXT (block))
     if (inlined_function_outer_scope_p (block))
       return true;
 
   return false;
+}
+
+/* Return true if the offset in STMT may come from several pointer steps folded
+   together, e.g., Linux's container_of, a member access and a step turned into
+   a single positive offset.  Such an offset can look like it leaves a subobject
+   when none of the steps in the source do.  The early pass runs before a
+   function's own statements are optimized, so only a statement from an inlined
+   function can be folded by then, since the inlined body already went through
+   the optimizations of its own function.  That includes a copy or a merge of
+   the pointer that the inlined function was given, since the steps to a member
+   can fold to no offset at all.  Any statement can be folded after that,
+   whether or not its offset is constant, and nothing in the statement tells a
+   folded offset from one straight from the source.  An offset from the source
+   that really leaves the subobject is left to the cap the early pass computed
+   from before the folding.  For __builtin_dynamic_object_size with an offset
+   that isn't constant, that cap is the dynamic size of the subobject, which the
+   early pass computes when the offset comes from the function's own body.
+   Otherwise, such an offset falls back to the bound of the enclosing object,
+   since a size of 0 would abort valid code.  */
+
+static bool
+object_size_offset_folded_p (gimple *stmt)
+{
+  if (!object_sizes_early)
+    return true;
+
+  /* A PHI has no block of its own, but the locations of its arguments do.  */
+  if (gphi *phi = dyn_cast <gphi *> (stmt))
+    {
+      for (unsigned i = 0; i < gimple_phi_num_args (phi); i++)
+	{
+	  location_t loc = gimple_phi_arg_location (phi, i);
+	  if (object_size_inlined_block_p (LOCATION_BLOCK (loc)))
+	    return true;
+	}
+      return false;
+    }
+
+  /* Lowering gives each of the function's own statements a block.  The inliner
+     adds the copy of a returned value without one.  */
+  tree block = gimple_block (stmt);
+  return !block || object_size_inlined_block_p (block);
 }
 
 /* The largest of the subobjects that OP0 may point into has WHOLESIZE bytes.
@@ -2633,12 +2659,16 @@ offset_stays_in_subobject_p (tree op0, tree op1, tree wholesize, tree top)
    *PWHOLESIZE to account for this and return true, or return false if OP0 + OP1
    is known to stay in the subobject.  Landing past the end of the subobject
    only counts when the offset is FOLDED, since an offset straight from the
-   source really does overflow the subobject there.  *PENCODED is the flag that
-   tells whether *PBYTES may be an encoding, which is updated along with it.  */
+   source really does overflow the subobject there.  LEFT tells that OP1 is the
+   sum of several steps and that the pointer was outside of the subobject before
+   the last one, so it counts as outside wherever it lands.  *PENCODED is the
+   flag that tells whether *PBYTES may be an encoding, which is updated along
+   with it.  */
 
 static bool
 size_outside_subobject (int object_size_type, tree op0, tree op1, bool folded,
-			tree *pbytes, tree *pwholesize, tree *pencoded)
+			bool left, tree *pbytes, tree *pwholesize,
+			tree *pencoded)
 {
   bool dynamic = (object_size_type & OST_DYNAMIC) != 0;
   tree bytes = *pbytes;
@@ -2653,7 +2683,9 @@ size_outside_subobject (int object_size_type, tree op0, tree op1, bool folded,
   /* A net offset that wrapped around is larger than any valid one, so comparing
      against the end of the subobject also catches an offset below its
      start.  */
-  tree outside = (folded
+  tree outside = (left
+		  ? boolean_true_node
+		  : folded
 		  ? fold_build2 (GE_EXPR, boolean_type_node, net, top)
 		  : fold_build2 (GT_EXPR, boolean_type_node, net,
 				 build_int_cstu (sizetype, offset_limit)));
@@ -2715,34 +2747,628 @@ size_outside_subobject (int object_size_type, tree op0, tree op1, bool folded,
      branch: the size for the subobject is 0 whenever OUTSIDE holds.  The whole
      size stays that of the subobject when the enclosing object is known, since
      size_for_offset uses the larger of the size and the whole size, which
-     still leaves the right result for further offsets in both cases.  An
-     unknown enclosing object's size of (size_t) -1 doesn't work that way: in
-     the subobject's whole size, it puts the pointer at the start of an object
-     of that size, where a later negative offset wraps the size around to a
-     tiny one.  Such a pointer gets a size of offset_limit in a whole size of
-     (size_t) -1 instead, which leaves more than any object can have after any
-     valid offset.  That size is only for later offsets, so it's flagged to
-     become (size_t) -1 for the user.  A pointer that stays inside gets less
-     than its subobject's size, which is below offset_limit, so the flag only
-     catches the encoding.  */
-  if (!known)
+     still leaves the right result for further offsets in both cases.  */
+  if (known)
     {
-      res = build_int_cstu (sizetype, offset_limit);
-      tree all = size_binop (MULT_EXPR,
-			     fold_convert (sizetype, unshare_expr (outside)),
-			     size_unknown (object_size_type));
-      *pwholesize = size_binop (MAX_EXPR, wholesize, all);
-      *pencoded = size_one_node;
+      *pbytes = size_binop (PLUS_EXPR, size_for_offset (bytes, op1, wholesize),
+			    size_binop (MULT_EXPR,
+					fold_convert (sizetype, outside), res));
+      return true;
     }
-  *pbytes = size_binop (PLUS_EXPR, size_for_offset (bytes, op1, wholesize),
-			size_binop (MULT_EXPR, fold_convert (sizetype, outside),
-				    res));
+
+  /* An unknown enclosing object's size of (size_t) -1 doesn't work that way:
+     in the subobject's whole size, it puts the pointer at the start of an
+     object of that size, where a later negative offset wraps the size around
+     to a tiny one.  A pointer below the subobject gets a size of offset_limit
+     in a whole size of (size_t) -1 instead, which leaves more than any object
+     can have after any valid offset.  A pointer past the end of the subobject
+     needs at least as much, but a later offset may step it back into the
+     subobject, as a loop or a chain of folded offsets can, where the size of
+     the subobject bounds it again.  Such a pointer gets offset_limit plus the
+     size of the subobject, in a whole size that's larger by its net offset
+     from the start of the subobject.  The next offset then finds the end of
+     the subobject at the size minus offset_limit, and the same net offset as
+     for a pointer inside the subobject, so a pointer back inside gets exactly
+     what's left of the subobject.  For any other pointer, the size minus
+     offset_limit wraps around to more than the larger of the size and the
+     whole size, so the smaller of the two is the end of the subobject in both
+     cases.  A pointer below the subobject, with its size of offset_limit,
+     reads as being past the end of a subobject of size 0, which keeps it
+     outside for good.  Only a pointer further past the end of the subobject
+     than any object reaches can wrap the new whole size around.  An offset
+     that isn't folded only takes the pointer outside when it lands below the
+     subobject or when an earlier folded offset already took it outside, which
+     a size of at least offset_limit tells.  Landing at or past the end of the
+     subobject from inside it leaves a size of 0 instead, as it does with a
+     known enclosing object.  These encodings are only for later offsets, so
+     a size of at least offset_limit is flagged to become (size_t) -1 for the
+     user.  A pointer that stays inside gets less than its subobject's size,
+     which is below offset_limit, so the flag only catches encodings.  */
+  tree limit = build_int_cstu (sizetype, offset_limit);
+  tree shift = fold_build2 (MINUS_EXPR, sizetype, bytes, limit);
+  tree end = size_binop (MIN_EXPR, unshare_expr (top), shift);
+  tree sub = size_binop (MIN_EXPR, wholesize, unshare_expr (shift));
+  tree out = fold_convert (sizetype,
+			   fold_build2 (GE_EXPR, boolean_type_node,
+					unshare_expr (net), end));
+  if (!folded)
+    {
+      tree was = fold_build2 (GE_EXPR, boolean_type_node,
+			      unshare_expr (bytes), limit);
+      was = size_binop (MAX_EXPR, fold_convert (sizetype, was),
+			fold_convert (sizetype, unshare_expr (outside)));
+      out = size_binop (MULT_EXPR, out, was);
+    }
+  tree below = fold_convert (sizetype,
+			     fold_build2 (GT_EXPR, boolean_type_node,
+					  unshare_expr (net), limit));
+  below = size_binop (MULT_EXPR, unshare_expr (out), below);
+  tree past = size_binop (MINUS_EXPR, unshare_expr (out),
+			  unshare_expr (below));
+  tree inner = size_binop (MINUS_EXPR,
+			   size_binop (MAX_EXPR, unshare_expr (end),
+				       unshare_expr (net)),
+			   unshare_expr (net));
+  *pbytes = size_binop (PLUS_EXPR, inner,
+			size_binop (PLUS_EXPR,
+				    size_binop (MULT_EXPR,
+						unshare_expr (out), limit),
+				    size_binop (MULT_EXPR,
+						unshare_expr (past),
+						unshare_expr (end))));
+  tree at = fold_build2 (PLUS_EXPR, sizetype, limit, unshare_expr (end));
+  at = fold_build2 (PLUS_EXPR, sizetype, at, unshare_expr (net));
+  tree all = size_binop (MULT_EXPR, below, size_unknown (object_size_type));
+  *pwholesize = size_binop (MAX_EXPR, size_binop (MAX_EXPR, sub, all),
+			    size_binop (MULT_EXPR, past, at));
+  *pencoded = size_one_node;
   return true;
 }
 
+/* If STMT moves a pointer, copies it or passes it through a call that returns
+   its argument, return that pointer and set *OFF to the offset of the result
+   from it, which is 0 unless STMT moves it.  Otherwise, return NULL_TREE and
+   set *OFF to 0.  */
+
+static tree
+object_size_step_base (gimple *stmt, tree *off)
+{
+  tree base = NULL_TREE;
+
+  *off = size_zero_node;
+  if (gcall *call = dyn_cast <gcall *> (stmt))
+    base = pass_through_call (call);
+  else if (gimple_assign_single_p (stmt) || gimple_assign_unary_nop_p (stmt))
+    base = gimple_assign_rhs1 (stmt);
+  else if (is_gimple_assign (stmt)
+	   && gimple_assign_rhs_code (stmt) == POINTER_PLUS_EXPR)
+    {
+      *off = gimple_assign_rhs2 (stmt);
+      return gimple_assign_rhs1 (stmt);
+    }
+
+  return (base
+	  && TREE_CODE (base) == SSA_NAME
+	  && POINTER_TYPE_P (TREE_TYPE (base))
+	  ? base : NULL_TREE);
+}
+
+/* If PTR is the result of a step or a copy that can be summed up with the steps
+   around it, return the pointer that it comes from and set *OFF to the offset
+   of PTR from there.  Otherwise, return NULL_TREE.  In the early pass, that
+   takes a statement in the function's own body, since one from an inlined
+   function may be folded.  */
+
+static tree
+object_size_plain_step (tree ptr, tree *off)
+{
+  if (TREE_CODE (ptr) != SSA_NAME)
+    return NULL_TREE;
+
+  gimple *stmt = SSA_NAME_DEF_STMT (ptr);
+  if (object_sizes_early && object_size_offset_folded_p (stmt))
+    return NULL_TREE;
+
+  return object_size_step_base (stmt, off);
+}
+
+/* If PTR is the result of a PHI whose arguments can be summed up with the steps
+   around it in the same way, return the PHI.  */
+
+static gphi *
+object_size_plain_phi (tree ptr)
+{
+  if (TREE_CODE (ptr) != SSA_NAME)
+    return NULL;
+
+  gphi *phi = dyn_cast <gphi *> (SSA_NAME_DEF_STMT (ptr));
+  if (phi && object_sizes_early && object_size_offset_folded_p (phi))
+    return NULL;
+
+  return phi;
+}
+
+/* Where a pointer is on at least one of the paths to it: below the start of the
+   subobject that the steps to it start in, or possibly below since a step back
+   took it to a place that isn't known, past the end of the subobject through
+   constant steps or right at the end.  STEPS_LEFT means that the pointer has
+   left the subobject for good.  */
+
+enum steps_flags
+{
+  STEPS_BELOW = 1,
+  STEPS_PAST = 2,
+  STEPS_END = 4,
+  STEPS_LEFT = 8
+};
+
+/* What object_size_steps_start found out about a pointer.  START is where the
+   steps that lead to it start, or NULL_TREE if that isn't known yet.  NOTED
+   tells if the rest is known.  SIZE is the size of the smallest subobject that
+   START may point into, or HOST_WIDE_INT_MAX if it isn't constant.  LEAST and
+   MOST are the smallest and the largest distance of the pointer from the start
+   of the subobject, which are only its real distance if EXACT is set.  A step
+   by an offset that isn't constant counts as an index that leads somewhere into
+   the subobject, so only the constants from there on are part of the distance,
+   and the same goes for a loop.  OUTER is the distance of the subobject from
+   the start of the structure or union that it's a member of, or 0 if that isn't
+   known.  FLAGS are the steps_flags.  */
+
+struct steps_info
+{
+  tree start;
+  offset_int size;
+  offset_int least;
+  offset_int most;
+  offset_int outer;
+  int flags;
+  bool exact;
+  bool noted;
+};
+
+/* The steps_info of each SSA name that object_size_steps_start looked at, kept
+   for the function at hand like the object sizes, so a chain of steps is only
+   followed once.  */
+
+static hash_map<tree, steps_info> *steps_infos;
+
+/* Return where the steps that lead to PTR start.  That's PTR if there are none
+   to follow or NULL_TREE if it isn't known yet.  */
+
+static tree
+object_size_known_start (tree ptr)
+{
+  if (TREE_CODE (ptr) != SSA_NAME || contains_abnormal_ssa_name_p (ptr))
+    return ptr;
+
+  return steps_infos->get (ptr)->start;
+}
+
+/* Return where the steps that lead to NAME start, going by what's known so far
+   about the pointers that NAME comes from.  */
+
+static tree
+object_size_find_start (tree name)
+{
+  tree off, base = object_size_plain_step (name, &off);
+  if (base)
+    return (contains_abnormal_ssa_name_p (base)
+	    ? name : object_size_known_start (base));
+
+  gphi *phi = object_size_plain_phi (name);
+  tree start = object_size_known_start (name);
+  if (!phi || start == name)
+    return name;
+
+  for (unsigned i = 0; i < gimple_phi_num_args (phi); i++)
+    {
+      tree from = object_size_known_start (gimple_phi_arg_def (phi, i));
+      if (!from)
+	continue;
+
+      /* The steps only start at a step or a PHI if they can't be followed any
+	 further from there.  */
+      if (contains_abnormal_ssa_name_p (from)
+	  || object_size_plain_step (from, &off)
+	  || object_size_plain_phi (from)
+	  || (start
+	      && !operand_equal_p (start, from, OEP_ADDRESS_OF_SAME_FIELD)))
+	return name;
+
+      if (!start)
+	start = from;
+    }
+
+  return start;
+}
+
+/* Return what's known about PTR, given that its steps start from START.  */
+
+static steps_info
+object_size_get_steps (tree ptr, tree start)
+{
+  if (TREE_CODE (ptr) == SSA_NAME && ptr != start)
+    return *steps_infos->get (ptr);
+
+  steps_info info = { start, HOST_WIDE_INT_MAX, 0, 0, 0, 0, false, true };
+  tree bytes, size, minbytes, minsize, addr = start;
+  if (TREE_CODE (start) == SSA_NAME
+      && gimple_assign_single_p (SSA_NAME_DEF_STMT (start)))
+    addr = gimple_assign_rhs1 (SSA_NAME_DEF_STMT (start));
+  if (TREE_CODE (addr) == ADDR_EXPR)
+    {
+      /* The address of an element doesn't have a static size if the index isn't
+	 constant, but its array does.  */
+      tree ref = TREE_OPERAND (addr, 0);
+      if (TREE_CODE (ref) == ARRAY_REF)
+	{
+	  tree index = TREE_OPERAND (ref, 1);
+	  ref = TREE_OPERAND (ref, 0);
+	  if (TREE_CODE (index) != INTEGER_CST)
+	    start = build_fold_addr_expr (ref);
+	}
+      if (TREE_CODE (ref) == COMPONENT_REF)
+	{
+	  tree pos = byte_position (TREE_OPERAND (ref, 1));
+	  if (TREE_CODE (pos) == INTEGER_CST)
+	    info.outer = wi::to_offset (pos);
+	}
+    }
+
+  if (compute_builtin_object_size (start, OST_SUBOBJECT, &bytes, &size)
+      && !size_unknown_p (size, OST_SUBOBJECT))
+    {
+      compute_builtin_object_size (start, OST_SUBOBJECT | OST_MINIMUM,
+				   &minbytes, &minsize);
+      info.size = wi::to_offset (size_unknown_p (minsize, OST_MINIMUM)
+				 ? size : minsize);
+      if (tree_int_cst_equal (size, minsize) && tree_int_cst_le (bytes, size))
+	{
+	  info.least = wi::to_offset (size) - wi::to_offset (bytes);
+	  info.most = wi::to_offset (size) - wi::to_offset (minbytes);
+	  info.exact = start == info.start && info.least == info.most;
+	}
+    }
+  return info;
+}
+
+/* The parts of a pointer offset: the CONSTANT one, if something else is ADDED
+   to that and how many things are TAKEN off, as in P -= N + 2, which adds
+   -2 - N.  NEGATIVE means that one of the things taken off may be less than
+   zero.  The pointer moves forward then, as it does for something added.  */
+
+struct offset_parts
+{
+  offset_int constant;
+  bool added;
+  unsigned taken;
+  bool negative;
+};
+
+/* Return the parts of the offset OFF that gets added to a pointer to get LHS.
+   An index computed in the source counts as added, even if it's a difference
+   like END - START, which P -= START - END adds as well.  The front end sums up
+   the steps in an expression like P - A + B in sizetype, which nothing in the
+   source has as its type.  Later passes may use the type of one of the offsets,
+   so any sum in such a type counts as several steps if OFF is FOLDED.  A value
+   that gets zero-extended is added, too, no matter how it's computed.  Only a
+   few definitions are looked at, and the rest counts as added.  */
+
+static offset_parts
+object_size_offset_parts (tree lhs, tree off, bool folded)
+{
+  offset_parts parts = { 0, false, 0, false };
+
+  /* The terms, each with the precision of the narrowest type that it's
+     converted to on the way to the offset, or 0 if it gets zero-extended.  */
+  auto_vec<std::pair<tree, unsigned>, 16> terms;
+  unsigned prec = TYPE_PRECISION (TREE_TYPE (off));
+
+  terms.safe_push (std::make_pair (off, prec));
+  for (unsigned i = 0; i < terms.length (); i++)
+    {
+      off = terms[i].first;
+      prec = terms[i].second;
+      gassign *def = (TREE_CODE (off) == SSA_NAME && i < 8
+		      ? dyn_cast <gassign *> (SSA_NAME_DEF_STMT (off)) : NULL);
+      tree_code code = def ? gimple_assign_rhs_code (def) : ERROR_MARK;
+      tree op0 = def ? gimple_assign_rhs1 (def) : NULL_TREE;
+      tree op1 = def ? gimple_assign_rhs2 (def) : NULL_TREE;
+      bool sum = (folded ? ptrofftype_p (TREE_TYPE (off))
+		  : TREE_TYPE (off) == sizetype);
+      tree taken = NULL_TREE;
+
+      if (TREE_CODE (off) == INTEGER_CST)
+	{
+	  parts.constant += offset_int::from (wi::to_wide (off), SIGNED);
+	  continue;
+	}
+      else if (CONVERT_EXPR_CODE_P (code))
+	{
+	  tree type = TREE_TYPE (op0);
+	  if (TYPE_UNSIGNED (type) && TYPE_PRECISION (type) < prec)
+	    prec = 0;
+	  prec = MIN (prec, TYPE_PRECISION (type));
+	  terms.safe_push (std::make_pair (op0, prec));
+	  continue;
+	}
+      else if (code == PLUS_EXPR && (sum || TREE_CODE (op1) == INTEGER_CST))
+	{
+	  terms.safe_push (std::make_pair (op0, prec));
+	  terms.safe_push (std::make_pair (op1, prec));
+	  continue;
+	}
+      else if (code == MINUS_EXPR && (sum || TREE_CODE (op0) == INTEGER_CST))
+	{
+	  terms.safe_push (std::make_pair (op0, prec));
+	  if (sum || object_size_negative_constant_p (op0))
+	    taken = op1;
+	}
+      else if (code == NEGATE_EXPR
+	       || code == BIT_NOT_EXPR
+	       || (code == MULT_EXPR
+		   && TREE_CODE (op1) == INTEGER_CST
+		   && object_size_negative_constant_p (op1)))
+	taken = op0;
+
+      if (!taken || prec == 0)
+	parts.added = true;
+      else
+	{
+	  parts.taken++;
+	  /* -TAKEN may well be positive in a type that's narrower than int.  */
+	  if (prec < TYPE_PRECISION (integer_type_node)
+	      || object_size_step_goes_back_p (lhs, taken, false))
+	    parts.negative = true;
+	}
+    }
+
+  return parts;
+}
+
+/* INFO is about a pointer.  Change it to be about LHS, which is that pointer
+   moved by OFF.  OFF may be several steps FOLDED into one.
+
+   A pointer that may be below the start of the subobject, as after Linux's
+   container_of, isn't about the subobject anymore when it moves forward from
+   there, even if it lands inside of the subobject or past its end.  Further
+   steps back don't matter, since the pointer is only inside then if it was
+   inside all along, but P -= N is a step forward if N is negative.  The same
+   goes for a pointer past the end that moves back or by an offset that isn't
+   constant, for one right at the end that moves on by such an offset, e.g., to
+   get at the data behind a header, and for an OFF that goes back and forward by
+   itself.  Where else OFF leads doesn't count, since NAME + LEN - 1 is an
+   ordinary way to write an index.  */
+
+static void
+object_size_add_step (steps_info *info, tree lhs, tree off, bool folded)
+{
+  if (integer_zerop (off))
+    return;
+
+  bool constant = TREE_CODE (off) == INTEGER_CST;
+  offset_parts parts = object_size_offset_parts (lhs, off, folded);
+  bool back = !parts.added && wi::les_p (parts.constant, 0);
+  bool forward = !back || parts.negative;
+  int flags = info->flags;
+  if (((flags & STEPS_BELOW) && forward)
+      || ((flags & STEPS_PAST) && (back || !constant))
+      || ((flags & STEPS_END) && !constant && forward)
+      || (parts.taken > 1 && parts.negative)
+      || (parts.taken
+	  && !back
+	  && (folded
+	      || parts.added
+	      || wi::gts_p (parts.constant, info->size))))
+    flags |= STEPS_LEFT;
+  flags &= back ? STEPS_LEFT | STEPS_BELOW : STEPS_LEFT;
+
+  if (!constant)
+    {
+      info->least = info->most = 0;
+      info->exact = false;
+    }
+  info->least += parts.constant;
+  info->most += parts.constant;
+
+  /* A step back from the subobject goes to the structure around it.  If it's
+     not known where the pointer was, a constant that's too small to get to the
+     start of the structure is taken to stay in the subobject.  An index such as
+     LEN - 1 or 16 - LEN isn't a step back unless it's FOLDED.  */
+  if ((parts.taken && back)
+      || (info->exact && wi::neg_p (info->least))
+      || ((folded || constant)
+	  && wi::neg_p (parts.constant)
+	  && wi::les_p (info->least, -info->outer)))
+    flags |= STEPS_BELOW;
+
+  if (wi::gts_p (info->most, info->size))
+    flags |= STEPS_PAST;
+  else if (constant && info->most == info->size)
+    flags |= STEPS_END;
+
+  info->flags = flags;
+}
+
+/* Find out about NAME, going by what's known about the pointers that NAME comes
+   from.  Return true if there's something new.  */
+
+static bool
+object_size_note_steps (tree name)
+{
+  tree start = object_size_known_start (name), off;
+  if (!start || start == name)
+    return false;
+
+  steps_info old = object_size_get_steps (name, start), info = old;
+  if (tree base = object_size_plain_step (name, &off))
+    {
+      info = object_size_get_steps (base, start);
+      if (!info.noted)
+	return false;
+      object_size_add_step (&info, name, off, !object_sizes_early);
+    }
+  else if (gphi *phi = object_size_plain_phi (name))
+    {
+      bool loop = false;
+      info.noted = false;
+      for (unsigned i = 0; i < gimple_phi_num_args (phi); i++)
+	{
+	  steps_info arg = object_size_get_steps (gimple_phi_arg_def (phi, i),
+						  start);
+	  if (!arg.noted)
+	    loop = true;
+	  else if (!info.noted)
+	    info = arg;
+	  else
+	    {
+	      info.least = wi::smin (info.least, arg.least);
+	      info.most = wi::smax (info.most, arg.most);
+	      info.exact &= arg.exact && info.least == info.most;
+	      info.flags |= arg.flags;
+	    }
+	}
+      if (!info.noted)
+	return false;
+      if (loop)
+	{
+	  info.least = info.most = 0;
+	  info.exact = false;
+	}
+    }
+
+  /* Only the flags can change later on, which takes a loop.  */
+  if (old.noted)
+    {
+      int flags = info.flags | old.flags;
+      if (flags == old.flags)
+	return false;
+      info = old;
+      info.flags = flags;
+    }
+  steps_infos->put (name, info);
+  return true;
+}
+
+/* Return the pointer that PTR is computed from through a chain of steps, each
+   of which moves or copies the result of the one before it.  The chain goes
+   through a PHI if everything it merges comes from the same pointer, as in a
+   loop that steps a pointer.  Otherwise, it ends at the first pointer that
+   isn't the result of a step, such as the address of a member.  Since every
+   path to PTR goes through the pointer that gets returned, its value is still
+   the one that PTR was computed from.  */
+
+static tree
+object_size_steps_start (tree ptr)
+{
+  auto_vec<tree, 16> names;
+  auto_vec<std::pair<tree, unsigned>, 16> stack;
+  tree off;
+  bool changed;
+
+  /* Collect PTR and the pointers behind it that weren't looked at before, each
+     one after the pointers that it comes from.  The distance from the start is
+     computed after PTR, which may be past the end of an abnormal name's live
+     range, so no chain goes through one of those.  */
+  auto visit = [&stack] (tree name)
+    {
+      if (TREE_CODE (name) == SSA_NAME
+	  && !contains_abnormal_ssa_name_p (name)
+	  && !steps_infos->get (name))
+	{
+	  steps_infos->put (name, {});
+	  stack.safe_push (std::make_pair (name, 0));
+	}
+    };
+
+  visit (ptr);
+  while (!stack.is_empty ())
+    {
+      tree name = stack.last ().first;
+      unsigned i = stack.last ().second++;
+      tree base = object_size_plain_step (name, &off);
+      gphi *phi = base ? NULL : object_size_plain_phi (name);
+      if (base && i == 0)
+	visit (base);
+      else if (phi && i < gimple_phi_num_args (phi))
+	visit (gimple_phi_arg_def (phi, i));
+      else
+	{
+	  names.safe_push (name);
+	  stack.pop ();
+	}
+    }
+
+  /* Then find out where all of them start.  A loop takes more than one round,
+     since it leads back to a pointer that isn't known in the first one.  The
+     distances have to wait until the starts are final.  */
+  do
+    {
+      changed = false;
+      for (tree name : names)
+	{
+	  tree start = object_size_find_start (name);
+	  if (start != object_size_known_start (name))
+	    {
+	      steps_infos->get (name)->start = start;
+	      changed = true;
+	    }
+	}
+    }
+  while (changed);
+
+  do
+    {
+      changed = false;
+      for (tree name : names)
+	changed |= object_size_note_steps (name);
+    }
+  while (changed);
+
+  /* Unreachable code can have a chain that only leads back to itself.  */
+  tree start = object_size_known_start (ptr);
+  return start ? start : ptr;
+}
+
+/* Return how far PTR is from START, the pointer that object_size_steps_start
+   returned for it.  A few steps in a row are summed up, since their offsets
+   tell later passes more than the two pointers do.  */
+
+static tree
+object_size_steps_offset (tree ptr, tree start)
+{
+  tree off = size_zero_node;
+  tree p = ptr, base, step;
+  int limit = 8;
+  while (p != start
+	 && (base = object_size_plain_step (p, &step))
+	 && !contains_abnormal_ssa_name_p (step)
+	 && (integer_zerop (step) || limit-- > 0))
+    {
+      off = fold_build2 (PLUS_EXPR, sizetype, step, off);
+      p = base;
+    }
+
+  return (p == start
+	  ? off
+	  : fold_build2 (MINUS_EXPR, sizetype, fold_convert (sizetype, ptr),
+			 fold_convert (sizetype, unshare_expr (start))));
+}
+
+/* Return true if PTR comes from a subobject of a known size through several
+   steps and has left that subobject before the last one, or may have.  */
+
+static bool
+object_size_left_subobject_p (tree ptr)
+{
+  steps_info info = object_size_get_steps (ptr, object_size_steps_start (ptr));
+  return info.size != HOST_WIDE_INT_MAX && (info.flags & STEPS_LEFT);
+}
+
 /* Compute object_sizes for VAR, defined to the result of an assignment
-   with operator POINTER_PLUS_EXPR.  Return true if the object size might
-   need reexamination  later.  */
+   with operator POINTER_PLUS_EXPR, or of a PHI that merges pointers stepped
+   from the same start.  Return true if the object size might need
+   reexamination later.  */
 
 static bool
 plus_stmt_object_size (struct object_size_info *osi, tree var, gimple *stmt)
@@ -2753,12 +3379,14 @@ plus_stmt_object_size (struct object_size_info *osi, tree var, gimple *stmt)
   tree op0, op1;
   bool reexamine = false;
   bool in_loop = false;
+  bool left = false;
 
-  if (gimple_assign_rhs_code (stmt) == POINTER_PLUS_EXPR)
-    {
-      op0 = gimple_assign_rhs1 (stmt);
-      op1 = gimple_assign_rhs2 (stmt);
-    }
+  op0 = object_size_step_base (stmt, &op1);
+  if (op0)
+    ;
+  else if (gimple_code (stmt) == GIMPLE_PHI
+	   || gimple_assign_rhs_code (stmt) == COND_EXPR)
+    op0 = var;
   else if (gimple_assign_rhs_code (stmt) == ADDR_EXPR)
     {
       tree rhs = TREE_OPERAND (gimple_assign_rhs1 (stmt), 0);
@@ -2771,6 +3399,45 @@ plus_stmt_object_size (struct object_size_info *osi, tree var, gimple *stmt)
 
   if (object_sizes_unknown_p (object_size_type, varno))
     return false;
+
+  /* The dynamic size of a subobject after a chain of steps only depends on
+     where the last step lands, which is a single offset from where the chain
+     starts.  Taken one at a time, a step that leaves the subobject downward
+     keeps the pointer outside of it for good, even when a later step brings it
+     back inside or past the end, since the size of a pointer below the
+     subobject can't carry how far below it went.  A loop would also have to
+     carry the sizes from one iteration to the next.  Take the whole chain as
+     one step instead, which gives 0 at or past the end of the subobject, the
+     exact size inside of it and the bound of the enclosing object below it.
+     Only a pointer that's known to have left the subobject before the last step
+     gets the bound of the enclosing object wherever it lands.  */
+  if (object_size_encodes_p (object_size_type))
+    {
+      tree start = object_size_steps_start (op0);
+      steps_info info = object_size_get_steps (op0, start);
+      object_size_add_step (&info, var, op1,
+			    object_size_offset_folded_p (stmt));
+      left = info.flags & STEPS_LEFT;
+      if (start != op0)
+	{
+	  op1 = fold_build2 (PLUS_EXPR, sizetype,
+			     object_size_steps_offset (op0, start),
+			     fold_convert (sizetype, op1));
+	  op0 = start;
+	}
+
+      /* A step that isn't folded doesn't tell how far past the end of the
+	 subobject it lands, which a folded one after it needs to know.  Any
+	 such step that's still behind OP0 isn't part of the sum, e.g., since
+	 the steps start from several pointers.  */
+      if (object_sizes_early
+	  && object_size_offset_folded_p (stmt)
+	  && object_size_unfolded_step_p (op0))
+	{
+	  unknown_object_size (osi, var);
+	  return false;
+	}
+    }
 
   /* Handle PTR + OFFSET here.  */
   if ((TREE_CODE (op0) == SSA_NAME || TREE_CODE (op0) == ADDR_EXPR))
@@ -2809,9 +3476,7 @@ plus_stmt_object_size (struct object_size_info *osi, tree var, gimple *stmt)
 
       bool maxsub = ((object_size_type & (OST_SUBOBJECT | OST_MINIMUM))
 		     == OST_SUBOBJECT);
-      bool folded = (maxsub
-		     && object_size_offset_folded_p (object_size_type, stmt,
-						     op0, op1));
+      bool folded = maxsub && object_size_offset_folded_p (stmt);
 
       /* The static maximum for a pointer stepped back in a loop or moved by a
 	 non-constant offset presumes the pointer never went below where it
@@ -2905,11 +3570,12 @@ plus_stmt_object_size (struct object_size_info *osi, tree var, gimple *stmt)
 	 selected, which has to be looked at in every pass since the pointer's
 	 sizes may only be complete in a later one.  */
       else if (maxsub
-	       && (!pos_offset || folded)
+	       && (!pos_offset || folded || left
+		   || (encoded && !integer_zerop (encoded)))
 	       && ((object_size_type & OST_DYNAMIC)
 		   || (TREE_CODE (coff) == INTEGER_CST && !in_loop))
 	       && size_outside_subobject (object_size_type, op0, coff, folded,
-					  &bytes, &wholesize, &encoded))
+					  left, &bytes, &wholesize, &encoded))
 	{
 	  /* An index that goes back from the constant part may stay in the old
 	     member, or have more left of the enclosing object if its range
@@ -3284,12 +3950,23 @@ collect_object_sizes_for (struct object_size_info *osi, tree var)
   if (outer_stmt)
     object_size_stmt = gimple_bb (stmt) ? stmt : NULL;
 
+  /* An inlined function can fold the address of a member to the pointer that it
+     was given, which leaves nothing but a copy or a merge of that pointer.  A
+     step in the function's own body before it doesn't tell what's left of the
+     new member, so handle the copy like a folded step that doesn't move the
+     pointer.  */
+  bool refolded = (object_sizes_early
+		   && object_size_encodes_p (object_size_type)
+		   && object_size_offset_folded_p (stmt)
+		   && object_size_unfolded_step_p (var));
+
   switch (gimple_code (stmt))
     {
     case GIMPLE_ASSIGN:
       {
 	tree rhs = gimple_assign_rhs1 (stmt);
-        if (gimple_assign_rhs_code (stmt) == POINTER_PLUS_EXPR
+        if (refolded
+	    || gimple_assign_rhs_code (stmt) == POINTER_PLUS_EXPR
 	    || (gimple_assign_rhs_code (stmt) == ADDR_EXPR
 		&& TREE_CODE (TREE_OPERAND (rhs, 0)) == MEM_REF))
           reexamine = plus_stmt_object_size (osi, var, stmt);
@@ -3313,7 +3990,9 @@ collect_object_sizes_for (struct object_size_info *osi, tree var)
       {
 	gcall *call_stmt = as_a <gcall *> (stmt);
         tree arg = pass_through_call (call_stmt);
-        if (arg)
+	if (refolded)
+	  reexamine = plus_stmt_object_size (osi, var, stmt);
+	else if (arg)
           {
             if (TREE_CODE (arg) == SSA_NAME
                 && POINTER_TYPE_P (TREE_TYPE (arg)))
@@ -3343,6 +4022,14 @@ collect_object_sizes_for (struct object_size_info *osi, tree var)
     case GIMPLE_PHI:
       {
 	unsigned i;
+
+	if (refolded
+	    || (object_size_encodes_p (object_size_type)
+		&& object_size_steps_start (var) != var))
+	  {
+	    reexamine = plus_stmt_object_size (osi, var, stmt);
+	    break;
+	  }
 
 	if (object_size_type & OST_DYNAMIC)
 	  {
@@ -3546,6 +4233,7 @@ enum object_size_chain_query
   CHAIN_MAY_STEP_BACK,
   CHAIN_REPEATS,
   CHAIN_STEPS_BACK,
+  CHAIN_UNION_MEMBER,
   CHAIN_END
 };
 
@@ -3611,6 +4299,8 @@ init_object_sizes (void)
       chain_known[i] = BITMAP_ALLOC (NULL);
       chain_answer[i] = BITMAP_ALLOC (NULL);
     }
+
+  steps_infos = new hash_map<tree, steps_info>;
 }
 
 
@@ -3626,6 +4316,9 @@ fini_object_sizes (void)
       BITMAP_FREE (chain_known[i]);
       BITMAP_FREE (chain_answer[i]);
     }
+
+  delete steps_infos;
+  steps_infos = NULL;
 
   for (object_size_type = 0; object_size_type < OST_END; object_size_type++)
     {
@@ -3651,18 +4344,22 @@ do_valueize (tree t)
 
 /* Walk the chain of definitions of PTR and call STEP with the result, the base
    and the offset of each step that moves a pointer.  Return true as soon as
-   STEP does.  A chain too long to walk also gives true, which is the
-   conservative answer for all the users of this.  With SUBOBJECT, stop at the
-   address of a member: where the enclosing object came from says nothing about
-   where a pointer is relative to one of that object's members.  */
+   STEP does.  A negative value from STEP leaves out what's behind that step.  A
+   chain too long to walk also gives true, which is the conservative answer for
+   all the users of this.  With SUBOBJECT, stop at the address of a member:
+   where the enclosing object came from says nothing about where a pointer is
+   relative to one of that object's members.  If MEMBER isn't null, also return
+   true as soon as it does for what one of the addresses refers to.  */
 
 template <typename F>
 static bool
-object_size_walk_steps (tree ptr, F step, bool subobject = false)
+object_size_walk_steps (tree ptr, F step, bool subobject = false,
+			bool (*member) (tree) = NULL)
 {
   auto_bitmap visited;
   auto_vec<tree, 8> worklist;
   int limit = param_ssa_name_def_chain_limit;
+  int res;
 
   worklist.safe_push (ptr);
   while (!worklist.is_empty ())
@@ -3671,6 +4368,8 @@ object_size_walk_steps (tree ptr, F step, bool subobject = false)
       if (TREE_CODE (ptr) == ADDR_EXPR)
 	{
 	  tree base = TREE_OPERAND (ptr, 0);
+	  if (member && member (base))
+	    return true;
 	  if (subobject && handled_component_p (base))
 	    continue;
 	  while (handled_component_p (base))
@@ -3707,25 +4406,31 @@ object_size_walk_steps (tree ptr, F step, bool subobject = false)
 	  switch (gimple_assign_rhs_code (stmt))
 	    {
 	    case POINTER_PLUS_EXPR:
-	      if (step (ptr, gimple_assign_rhs1 (stmt),
-			gimple_assign_rhs2 (stmt)))
+	      res = step (ptr, gimple_assign_rhs1 (stmt),
+			  gimple_assign_rhs2 (stmt));
+	      if (res > 0)
 		return true;
-	      worklist.safe_push (gimple_assign_rhs1 (stmt));
+	      if (res == 0)
+		worklist.safe_push (gimple_assign_rhs1 (stmt));
 	      break;
 
 	    case ADDR_EXPR:
 	      {
 		tree base = TREE_OPERAND (gimple_assign_rhs1 (stmt), 0);
+		if (member && member (base))
+		  return true;
 		if (subobject && handled_component_p (base))
 		  break;
 		while (handled_component_p (base))
 		  base = TREE_OPERAND (base, 0);
 		if (TREE_CODE (base) == MEM_REF)
 		  {
-		    if (step (ptr, TREE_OPERAND (base, 0),
-			      TREE_OPERAND (base, 1)))
+		    res = step (ptr, TREE_OPERAND (base, 0),
+				TREE_OPERAND (base, 1));
+		    if (res > 0)
 		      return true;
-		    worklist.safe_push (TREE_OPERAND (base, 0));
+		    if (res == 0)
+		      worklist.safe_push (TREE_OPERAND (base, 0));
 		  }
 		break;
 	      }
@@ -3776,6 +4481,18 @@ object_size_variable_offset_p (tree ptr, bool negative)
 
       return !negative || object_size_step_goes_back_p (lhs, off, false);
     }, negative);
+}
+
+/* Return true if PTR was computed with an offset that isn't folded, inside of
+   the subobject it points into and without a folded one after it.  */
+
+static bool
+object_size_unfolded_step_p (tree ptr)
+{
+  return object_size_walk_steps (ptr, [] (tree lhs, tree, tree)
+    {
+      return object_size_offset_folded_p (SSA_NAME_DEF_STMT (lhs)) ? -1 : 1;
+    }, true);
 }
 
 /* Return true if the step that gives LHS from BASE repeats, i.e., BASE is
@@ -3856,6 +4573,32 @@ object_size_may_step_back_p (tree ptr)
 {
   return object_size_chain_memo (CHAIN_MAY_STEP_BACK, ptr,
 				 object_size_may_step_back_1);
+}
+
+/* Return true if the reference REF goes through a member of a union.  */
+
+static bool
+object_size_union_ref_p (tree ref)
+{
+  for (; handled_component_p (ref); ref = TREE_OPERAND (ref, 0))
+    if (TREE_CODE (ref) == COMPONENT_REF
+	&& TREE_CODE (TREE_TYPE (TREE_OPERAND (ref, 0))) != RECORD_TYPE)
+      return true;
+
+  return false;
+}
+
+/* Return true if the subobject that PTR was computed from may be in a union,
+   where another member can be at the same address.  */
+
+static bool
+object_size_union_member_p (tree ptr)
+{
+  return object_size_chain_memo (CHAIN_UNION_MEMBER, ptr, [] (tree ptr)
+    {
+      return object_size_walk_steps (ptr, [] (tree, tree, tree) { return 0; },
+				     true, object_size_union_ref_p);
+    });
 }
 
 /* Return true if the constant CST is negative, either as a value of its type or
@@ -4431,12 +5174,47 @@ object_size_step_returns_p (tree lhs, tree base, tree off)
   return object_size_may_step_back_p (base);
 }
 
+/* Return true if PTR is computed through a step in the function's own body
+   whose offset isn't constant or which repeats, without going through the
+   address of a member on the way.  Such a step is still the one in the source,
+   so the dynamic size of the subobject comes out exact for it now, while the
+   late pass can't tell it from a folded one.  That isn't so after an inlined
+   step from a member of a union, which may have led to another member at the
+   same address.  A chain too long to walk gives false.  */
+
+static bool
+object_size_own_variable_step_p (tree ptr)
+{
+  bool found = false;
+  object_size_walk_steps (ptr, [&found] (tree lhs, tree base, tree off)
+    {
+      found = (!object_size_offset_folded_p (SSA_NAME_DEF_STMT (lhs))
+	       && (TREE_CODE (off) != INTEGER_CST
+		   || object_size_step_repeats_p (lhs, base)));
+      return found;
+    }, true);
+  if (!found)
+    return false;
+
+  /* The steps from there on are all from the function's own body.  */
+  ptr = object_size_steps_start (ptr);
+  if (!object_size_union_member_p (ptr))
+    return true;
+
+  return !object_size_walk_steps (ptr, [] (tree lhs, tree, tree)
+    {
+      return object_size_offset_folded_p (SSA_NAME_DEF_STMT (lhs));
+    }, true);
+}
+
 /* Process a __builtin_object_size or __builtin_dynamic_object_size call in
    CALL early for subobjects before any object information is lost due to
    optimization.  Insert a MIN or MAX expression of the result and
    __builtin_object_size at I so that it may be processed in the second pass.
    __builtin_dynamic_object_size is treated like __builtin_object_size here
-   since we're only looking for constant bounds.  */
+   since we're only looking for constant bounds, except for a subobject size
+   whose pointer moves by an offset from the function's own body that isn't
+   constant.  */
 
 static void
 early_object_sizes_execute_one (gimple_stmt_iterator *i, gimple *call)
@@ -4457,6 +5235,66 @@ early_object_sizes_execute_one (gimple_stmt_iterator *i, gimple *call)
   if (TREE_CODE (ptr) != ADDR_EXPR && TREE_CODE (ptr) != SSA_NAME)
     return;
 
+  tree type = TREE_TYPE (lhs);
+  tree bytes;
+
+  /* The late pass gives an offset that lands past the end of a subobject the
+     rest of the enclosing object, since it can't tell an offset written in the
+     source from several folded together.  For an offset from the function's
+     own body, the dynamic size of the subobject computed now is exact and
+     drops to 0 past the end, which is what the size of the subobject means.
+     When the enclosing object is already known, that's the size.  Otherwise,
+     use it to cap the size of the whole object, which leaves the late pass
+     only the work of finding the enclosing object, as inlining this function
+     may reveal.  An offset that may be negative is fine too, since a pointer
+     that lands below the subobject gets the bound of the enclosing object
+     here as well.  A subobject without a static size, such as a flexible
+     array member, or an index into an array of structures that may be
+     negative is left to the late pass.  The steps of the function's own body
+     that lead to PTR are sized as one offset from the pointer they start
+     from, so that pointer is the one that needs a static size.  A step that
+     may take PTR below the subobject leaves the static maximum for PTR itself
+     to the enclosing object, which isn't known behind a parameter, but the
+     dynamic size doesn't depend on that.  */
+  tree start, whole;
+  if (object_size_type == 1
+      && gimple_call_builtin_p (call, BUILT_IN_DYNAMIC_OBJECT_SIZE)
+      && object_size_own_variable_step_p (ptr)
+      && (start = object_size_steps_start (ptr))
+      && !object_size_pointer_index_may_go_below_p (start, false)
+      && compute_builtin_object_size (start, object_size_type, &bytes)
+      && compute_builtin_object_size (ptr, OST_DYNAMIC | OST_SUBOBJECT,
+				      &bytes)
+      && TREE_CODE (bytes) != INTEGER_CST)
+    {
+      bytes = force_gimple_operand_gsi (i, fold_convert (type, bytes), true,
+					NULL_TREE, true, GSI_SAME_STMT);
+      if (compute_builtin_object_size (ptr, OST_DYNAMIC, &whole))
+	{
+	  replace_call_with_value (i, bytes);
+	  return;
+	}
+      tree tem = make_ssa_name (type);
+      gimple_call_set_lhs (call, tem);
+      gimple_call_set_arg (call, 1, build_int_cst (TREE_TYPE (ost), 0));
+      gimple *g = gimple_build_assign (lhs, MIN_EXPR, tem, bytes);
+      gsi_insert_after (i, g, GSI_NEW_STMT);
+      update_stmt (call);
+      return;
+    }
+
+  /* If PTR left the subobject before its last step, the size of the whole
+     object is what counts.  Ask for that one, since the late pass can't tell
+     anymore if the steps are folded into one by then.  */
+  if (object_size_type == 1
+      && gimple_call_builtin_p (call, BUILT_IN_DYNAMIC_OBJECT_SIZE)
+      && object_size_left_subobject_p (ptr))
+    {
+      gimple_call_set_arg (call, 1, build_int_cst (TREE_TYPE (ost), 0));
+      update_stmt (call);
+      return;
+    }
+
   /* The static estimate for a non-constant offset or a pointer stepped back in
      a loop presumes that the pointer stays in the subobject.
      __builtin_dynamic_object_size can see where the pointer actually goes when
@@ -4471,8 +5309,6 @@ early_object_sizes_execute_one (gimple_stmt_iterator *i, gimple *call)
 	  || object_size_pointer_index_may_go_below_p (ptr, true)))
     return;
 
-  tree type = TREE_TYPE (lhs);
-  tree bytes;
   if (!compute_builtin_object_size (ptr, object_size_type, &bytes)
       || !int_fits_type_p (bytes, type))
     return;
