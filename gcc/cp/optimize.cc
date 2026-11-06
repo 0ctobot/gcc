@@ -331,6 +331,9 @@ maybe_thunk_body (tree fn, bool force)
 	 have these flags set.  */
       DECL_WEAK (fn) = false;
       DECL_COMDAT (fn) = false;
+      /* The clones have their own copy of a weakref attribute, which makes
+	 them weak.  It has no meaning for a local function.  */
+      DECL_ATTRIBUTES (fn) = remove_attribute ("weakref", DECL_ATTRIBUTES (fn));
     }
   else
     {
