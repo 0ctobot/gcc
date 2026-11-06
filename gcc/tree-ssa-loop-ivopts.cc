@@ -610,6 +610,12 @@ struct ivopts_data
   /* The bitmap of indices in version_info whose value was changed.  */
   bitmap relevant;
 
+  /* The pointers that got rewritten on their own, and what the function
+     computed each of them from, or null if that's an integer.  Candidates for
+     pointers are integers, so the statement of such a pointer can be a
+     conversion now even if the function only did pointer arithmetic.  */
+  hash_map<tree, tree> *rewritten_ptrs;
+
   /* The uses of induction variables.  */
   vec<iv_group *> vgroups;
 
@@ -1090,6 +1096,7 @@ tree_ssa_iv_optimize_init (struct ivopts_data *data)
   data->version_info_size = 2 * num_ssa_names;
   data->version_info = XCNEWVEC (struct version_info, data->version_info_size);
   data->relevant = BITMAP_ALLOC (NULL);
+  data->rewritten_ptrs = new hash_map<tree, tree>;
   data->important_candidates = BITMAP_ALLOC (NULL);
   data->max_inv_var_id = 0;
   data->max_inv_expr_id = 0;
@@ -7526,6 +7533,104 @@ create_new_ivs (struct ivopts_data *data, class iv_ca *set)
     }
 }
 
+/* What a pointer was computed from.  */
+
+struct pointer_origin
+{
+  /* The SSA names that it was computed from by pointer arithmetic alone, and
+     the pointer itself.  */
+  auto_bitmap names;
+
+  /* The object if that computation starts with the address of one.  */
+  tree object = NULL_TREE;
+};
+
+/* Return true if the function made pointer PTR by converting an integer,
+   looking back through pointer arithmetic, pointer conversions and PHI nodes.
+   The base of an iv can't answer this since an address lowered to an affine
+   combination also gets rewritten as an integer sum, even when the function
+   only did pointer arithmetic on it.  VISITED holds the names seen so far and
+   DEPTH the length of the chain, and an overly long chain counts as a
+   conversion.
+
+   Unless ORIGIN is null, record PTR and what it was computed from there, up to
+   the first PHI node that merges pointers.  The walk never enters the integer
+   operand of a conversion or the offset of a pointer addition, so PTR is
+   computed from all of that by pointer arithmetic alone.  That doesn't hold for
+   the arguments of a PHI node since PTR only gets one of them, and a loop's PHI
+   node can take the pointer that the previous iteration converted from an
+   integer.  If no iteration does that, the PHI node of an iv is its initial
+   value plus an offset, and the walk goes on with the initial value.  */
+
+static bool
+pointer_from_integer_p (struct ivopts_data *data, tree ptr, bitmap visited,
+			pointer_origin *origin, unsigned depth)
+{
+  if (TREE_CODE (ptr) == ADDR_EXPR)
+    {
+      tree base = get_base_address (TREE_OPERAND (ptr, 0));
+      if (base && (TREE_CODE (base) == MEM_REF
+		   || TREE_CODE (base) == TARGET_MEM_REF))
+	return pointer_from_integer_p (data, TREE_OPERAND (base, 0), visited,
+				       origin, depth);
+      if (origin)
+	origin->object = base;
+      return false;
+    }
+
+  if (TREE_CODE (ptr) != SSA_NAME
+      || !bitmap_set_bit (visited, SSA_NAME_VERSION (ptr)))
+    return false;
+
+  if (origin)
+    bitmap_set_bit (origin->names, SSA_NAME_VERSION (ptr));
+
+  if ((int) depth >= param_ssa_name_def_chain_limit)
+    return true;
+
+  if (tree *src = data->rewritten_ptrs->get (ptr))
+    return !*src || pointer_from_integer_p (data, *src, visited, origin,
+					    depth + 1);
+
+  gimple *def = SSA_NAME_DEF_STMT (ptr);
+  if (gphi *phi = dyn_cast <gphi *> (def))
+    {
+      tree init = NULL_TREE;
+      if (gimple_bb (phi) == data->current_loop->header && get_iv (data, ptr))
+	init = PHI_ARG_DEF_FROM_EDGE (phi,
+				      loop_preheader_edge (data->current_loop));
+
+      for (unsigned i = 0; i < gimple_phi_num_args (phi); i++)
+	{
+	  tree arg = gimple_phi_arg_def (phi, i);
+	  if (arg != init
+	      && pointer_from_integer_p (data, arg, visited, NULL, depth + 1))
+	    return true;
+	}
+      return init && pointer_from_integer_p (data, init, visited, origin,
+					     depth + 1);
+    }
+
+  if (!is_gimple_assign (def))
+    return false;
+
+  tree rhs = gimple_assign_rhs1 (def);
+  switch (gimple_assign_rhs_code (def))
+    {
+    CASE_CONVERT:
+      if (INTEGRAL_TYPE_P (TREE_TYPE (rhs)))
+	return true;
+      /* FALLTHRU */
+    case SSA_NAME:
+    case ADDR_EXPR:
+    case POINTER_PLUS_EXPR:
+      return pointer_from_integer_p (data, rhs, visited, origin, depth + 1);
+
+    default:
+      return false;
+    }
+}
+
 /* Rewrites USE (definition of iv used in a nonlinear expression)
    using candidate CAND.  */
 
@@ -7535,7 +7640,7 @@ rewrite_use_nonlinear_expr (struct ivopts_data *data,
 {
   gassign *ass;
   gimple_stmt_iterator bsi;
-  tree comp, type = get_use_type (use), tgt;
+  tree comp, type = get_use_type (use), tgt, src;
 
   /* An important special case -- if we are asked to express value of
      the original iv by itself, just exit; there is no need to
@@ -7588,16 +7693,28 @@ rewrite_use_nonlinear_expr (struct ivopts_data *data,
       if (name_info (data, tgt)->preserve_biv)
 	return;
 
+      src = PHI_ARG_DEF_FROM_EDGE (use->stmt,
+				   loop_preheader_edge (data->current_loop));
       bsi = gsi_after_labels (gimple_bb (use->stmt));
       break;
 
     case GIMPLE_ASSIGN:
       tgt = gimple_assign_lhs (use->stmt);
+      src = gimple_assign_rhs1 (use->stmt);
       bsi = gsi_for_stmt (use->stmt);
       break;
 
     default:
       gcc_unreachable ();
+    }
+
+  /* The references that are based on TGT get rewritten later.  */
+  if (POINTER_TYPE_P (TREE_TYPE (tgt)))
+    {
+      auto_bitmap visited;
+      if (pointer_from_integer_p (data, tgt, visited, NULL, 0))
+	src = NULL_TREE;
+      data->rewritten_ptrs->put (tgt, src);
     }
 
   aff_tree aff_inv, aff_var;
@@ -7637,6 +7754,11 @@ rewrite_use_nonlinear_expr (struct ivopts_data *data,
 			  fold_convert (TREE_TYPE (comp_op1), comp_op2));
       comp = fold_build2 (PLUS_EXPR, TREE_TYPE (comp_op1), comp,
 			  wide_int_to_tree (TREE_TYPE (comp_op1), offset));
+
+      /* TGT becomes a conversion that can be equal to a pointer into another
+	 object, like a new base in rewrite_use_address.  */
+      if (POINTER_TYPE_P (type))
+	SSA_NAME_RANGE_INFO (tgt) = NULL;
     }
 
   comp = fold_convert (type, comp);
@@ -7783,6 +7905,173 @@ get_alias_ptr_type_for_ptr_address (iv_use *use)
 }
 
 
+/* Fill in ORIGIN for the pointer that USE accesses memory with.  */
+
+static void
+get_use_origin (struct ivopts_data *data, struct iv_use *use,
+		pointer_origin *origin)
+{
+  tree ptr = *use->op_p;
+
+  if (use->type != USE_PTR_ADDRESS)
+    {
+      ptr = get_base_address (ptr);
+      if (!ptr)
+	return;
+      if (TREE_CODE (ptr) != MEM_REF && TREE_CODE (ptr) != TARGET_MEM_REF)
+	{
+	  origin->object = ptr;
+	  return;
+	}
+      ptr = TREE_OPERAND (ptr, 0);
+    }
+
+  auto_bitmap visited;
+  pointer_from_integer_p (data, ptr, visited, origin, 0);
+}
+
+/* Return true if a pointer with origin ORIGIN and pointer PTR point into the
+   same object, since the function computed both from a common name or object by
+   pointer arithmetic alone.  */
+
+static bool
+same_origin_p (struct ivopts_data *data, pointer_origin &origin, tree ptr)
+{
+  auto_bitmap visited;
+  pointer_origin ptr_origin;
+
+  pointer_from_integer_p (data, ptr, visited, &ptr_origin, 0);
+  return (bitmap_intersect_p (ptr_origin.names, origin.names)
+	  || (ptr_origin.object
+	      && origin.object
+	      && operand_equal_p (ptr_origin.object, origin.object, 0)));
+}
+
+/* Add the SSA names and objects that the function computed VAL from to SOURCES,
+   looking through integer arithmetic and conversions.  Leave out the offset of
+   a pointer addition and the difference of two pointers since these can't lead
+   from one object to another.  Return true if one of them is in OTHER, or if
+   the walk takes too many steps.  */
+
+static bool
+collect_sources (tree val, hash_set<tree> *sources, hash_set<tree> *other)
+{
+  auto_vec<tree, 16> worklist;
+  worklist.quick_push (val);
+  for (int steps = 0; !worklist.is_empty (); steps++)
+    {
+      if (steps + (int) worklist.length () > param_ssa_name_def_chain_limit)
+	return true;
+      val = worklist.pop ();
+      if (TREE_CODE (val) == ADDR_EXPR)
+	{
+	  val = get_base_address (TREE_OPERAND (val, 0));
+	  if (TREE_CODE (val) == MEM_REF || TREE_CODE (val) == TARGET_MEM_REF)
+	    val = TREE_OPERAND (val, 0);
+	}
+      else if (EXPR_P (val))
+	for (int i = 0; i < TREE_OPERAND_LENGTH (val); i++)
+	  worklist.safe_push (TREE_OPERAND (val, i));
+
+      if ((TREE_CODE (val) != SSA_NAME && !DECL_P (val))
+	  || sources->add (val))
+	continue;
+      if (other && other->contains (val))
+	return true;
+      if (TREE_CODE (val) != SSA_NAME)
+	continue;
+
+      gimple *def = SSA_NAME_DEF_STMT (val);
+      if (gphi *phi = dyn_cast <gphi *> (def))
+	for (unsigned i = 0; i < gimple_phi_num_args (phi); i++)
+	  worklist.safe_push (gimple_phi_arg_def (phi, i));
+      else if (is_gimple_assign (def)
+	       && !gimple_vuse (def)
+	       && gimple_assign_rhs_code (def) != POINTER_DIFF_EXPR)
+	{
+	  worklist.safe_push (gimple_assign_rhs1 (def));
+	  if (gimple_assign_rhs_code (def) != POINTER_PLUS_EXPR)
+	    for (unsigned i = 2; i < gimple_num_ops (def); i++)
+	      worklist.safe_push (gimple_op (def, i));
+	}
+    }
+  return false;
+}
+
+/* AFF is the address of memory reference USE.  An affine combination looks
+   through conversions, so a pointer element of AFF doesn't have to be a pointer
+   that the access is based on.  It can be a term of an integer sum, as in
+   (T *) ((uintptr_t) &obj + off) where OFF was computed from the address of
+   another object, it can be part of the offset in a pointer addition, and it
+   can come from the base of an unrelated candidate.  create_mem_ref would make
+   such an element the base or symbol of the reference, which claims that the
+   access lies within that object, and the alias oracle believes it.
+
+   Convert the pointer elements that create_mem_ref could pick to integers,
+   except for those that the function based the access on.  Also convert those
+   to another address space than the one that's accessed, since the base of a
+   reference decides on its address space.  VAR is the variable of the
+   candidate and *BASE_HINT is the same if it's meant to be the base.
+   Set *BASE_HINT to null if VAR is a pointer that got converted.  Return true
+   if AFF has no base then, or if its base can't be told apart from the rest of
+   AFF.  */
+
+static bool
+demote_foreign_pointers (struct ivopts_data *data, struct iv_use *use,
+			 aff_tree *aff, tree var, tree *base_hint)
+{
+  addr_space_t as = TYPE_ADDR_SPACE (use->mem_type);
+  bool demoted = false, var_base_p = false;
+  tree base = NULL_TREE;
+  pointer_origin origin;
+
+  get_use_origin (data, use, &origin);
+
+  for (unsigned i = 0; i < aff->n; i++)
+    {
+      tree val = aff->elts[i].val;
+      if (aff->elts[i].coef != 1)
+	continue;
+
+      bool hint_p = *base_hint && operand_equal_p (val, *base_hint, 0);
+      if (!POINTER_TYPE_P (TREE_TYPE (val)))
+	/* A pointer made from an integer has no points-to information, so it's
+	   fine as a base of any reference.  */
+	var_base_p |= hint_p;
+      else if (TYPE_ADDR_SPACE (TREE_TYPE (TREE_TYPE (val))) == as
+	       && same_origin_p (data, origin, val))
+	base = val;
+      else
+	{
+	  aff->elts[i].val = fold_convert (sizetype, val);
+	  demoted = true;
+	  if (hint_p)
+	    *base_hint = NULL_TREE;
+	}
+    }
+
+  if (!base)
+    return demoted && !var_base_p;
+
+  /* The base and the index take one element each, and any other one gets added
+     to the base.  If it was computed from the pointer in the base as well, the
+     sum can be another object's address, as in P - ((uintptr_t) P - (uintptr_t)
+     Q).  VAR can't lead to that since later passes don't look through it.  */
+  if (aff->n > 2)
+    {
+      hash_set<tree> base_sources, sources;
+      if (collect_sources (base, &base_sources, NULL))
+	return true;
+      for (unsigned i = 0; i < aff->n; i++)
+	if (aff->elts[i].val != base
+	    && !operand_equal_p (aff->elts[i].val, var, 0)
+	    && collect_sources (aff->elts[i].val, &sources, &base_sources))
+	  return true;
+    }
+
+  return false;
+}
+
 /* Rewrites USE (address that is an iv) using candidate CAND.  */
 
 static void
@@ -7811,6 +8100,22 @@ rewrite_use_address (struct ivopts_data *data,
   tree iv = var_at_stmt (data->current_loop, cand, use->stmt);
   tree base_hint = (cand->iv->base_object) ? iv : NULL_TREE;
   gimple_stmt_iterator bsi = gsi_for_stmt (use->stmt);
+
+  /* Without a real base, compute the whole address as an integer and base the
+     reference on the result.  A pointer made from any single term could be
+     folded back into the object's address.  The reference can't get a plain
+     integer base because create_mem_ref only knows how to add to pointers.  */
+  if (demote_foreign_pointers (data, use, &aff, iv, &base_hint))
+    {
+      qualifier_set qual {TYPE_UNQUALIFIED, TYPE_ADDR_SPACE (use->mem_type)};
+      tree ptr_type
+	= build_pointer_type (build_qualified_type (void_type_node, qual));
+      tree addr = fold_convert (ptr_type, aff_combination_to_tree (&aff));
+      addr = force_gimple_operand_gsi (&bsi, addr, true, NULL_TREE,
+				       true, GSI_SAME_STMT);
+      aff_combination_elt (&aff, aff.type, addr);
+    }
+
   tree type = use->mem_type;
   tree alias_ptr_type;
   if (use->type == USE_PTR_ADDRESS)
@@ -7847,7 +8152,17 @@ rewrite_use_address (struct ivopts_data *data,
 					  true, GSI_SAME_STMT);
 	  ref = build2 (MEM_REF, type, ref, build_zero_cst (alias_ptr_type));
 	}
+
+      /* A base that was made here can be equal to a pointer into another
+	 object.  If a later pass finds that out, it can use one name for both,
+	 and the accesses to the other object would get the points-to
+	 information of this one.  Leave such a base without any.  */
+      tree base = TREE_OPERAND (ref, 0);
+      bool new_base_p = (TREE_CODE (base) == SSA_NAME
+			 && !SSA_NAME_RANGE_INFO (base));
       copy_ref_info (ref, *use->op_p);
+      if (new_base_p)
+	SSA_NAME_RANGE_INFO (base) = NULL;
     }
 
   *use->op_p = ref;
@@ -8189,6 +8504,7 @@ tree_ssa_iv_optimize_finalize (struct ivopts_data *data)
   free_loop_data (data);
   free (data->version_info);
   BITMAP_FREE (data->relevant);
+  delete data->rewritten_ptrs;
   BITMAP_FREE (data->important_candidates);
 
   decl_rtl_to_reset.release ();
