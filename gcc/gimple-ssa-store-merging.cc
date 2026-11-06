@@ -168,6 +168,7 @@
 #include "expr.h"	/* For get_bit_range.  */
 #include "optabs-tree.h"
 #include "dbgcnt.h"
+#include "tree-ssa-loop-ivopts.h"
 #include "selftest.h"
 
 /* The maximum size (in bits) of the stores this pass should generate.  */
@@ -333,6 +334,13 @@ init_symbolic_number (struct symbolic_number *n, tree src)
   int size;
 
   if (!INTEGRAL_TYPE_P (TREE_TYPE (src)) && !POINTER_TYPE_P (TREE_TYPE (src)))
+    return false;
+
+  /* The replacement reads the source at the statement it replaces, which can
+     be past a definition of another version of the same variable.  Versions
+     of an abnormal SSA name must coalesce and thus cannot overlap, so don't
+     track through one.  */
+  if (TREE_CODE (src) == SSA_NAME && SSA_NAME_OCCURS_IN_ABNORMAL_PHI (src))
     return false;
 
   n->base_addr = n->offset = n->alias_set = n->vuse = NULL_TREE;
@@ -1279,6 +1287,14 @@ bswap_replace (gimple_stmt_iterator gsi, gimple *ins_stmt, tree fndecl,
 	  basic_block ins_bb = gimple_bb (ins_stmt);
 	  basic_block cur_bb = gimple_bb (cur_stmt);
 	  if (!dominated_by_p (CDI_DOMINATORS, cur_bb, ins_bb))
+	    return NULL_TREE;
+
+	  /* Moving cur_stmt up to the load defines its result earlier, where
+	     another version of the same variable can still be live.  Versions
+	     of an abnormal SSA name must coalesce and thus cannot overlap, so
+	     don't move the definition of one.  */
+	  if (TREE_CODE (tgt) == SSA_NAME
+	      && SSA_NAME_OCCURS_IN_ABNORMAL_PHI (tgt))
 	    return NULL_TREE;
 
 	  /* Move cur_stmt just before one of the load of the original
@@ -3156,6 +3172,12 @@ imm_store_chain_info::try_coalesce_bswap (merged_store_group *merged_store,
       for (tree ref : refs)
 	if (stmts_may_clobber_ref_p (first_stmt, last_stmt, ref))
 	  return false;
+      /* The load moves away from the original loads then, so its address can't
+	 use an abnormal SSA name, which could overlap another version of its
+	 variable at the last store.  */
+      if (contains_abnormal_ssa_name_p (n.base_addr)
+	  || contains_abnormal_ssa_name_p (n.offset))
+	return false;
       n.vuse = NULL_TREE;
     }
 
@@ -5240,7 +5262,11 @@ handled_load (gimple *gs, store_operand_info *op,
 	= mem_valid_for_store_merging (mem, &op->bitsize, &op->bitpos,
 				       &op->bitregion_start,
 				       &op->bitregion_end);
+      /* The merged load is emitted at the last store, past which an abnormal
+	 SSA name in the address can't be used since it could then overlap
+	 another version of its variable.  */
       if (op->base_addr != NULL_TREE
+	  && !contains_abnormal_ssa_name_p (op->base_addr)
 	  && known_eq (op->bitsize, bitsize)
 	  && multiple_p (op->bitpos - bitpos, BITS_PER_UNIT)
 	  && known_ge (op->bitpos - op->bitregion_start,
@@ -5287,7 +5313,13 @@ pass_store_merging::process_store (gassign *stmt)
   if (known_eq (bitsize, 0U))
     return false;
 
+  /* The merged stores are emitted at the last store in the group, and a split
+     store covering exactly one original store reuses that store's value there.
+     An abnormal SSA name can't be used that far down since it could then
+     overlap another version of its variable, so don't track such a store.  */
   bool invalid = (base_addr == NULL_TREE
+		  || (TREE_CODE (rhs) == SSA_NAME
+		      && SSA_NAME_OCCURS_IN_ABNORMAL_PHI (rhs))
 		  || (maybe_gt (bitsize,
 				(unsigned int) MAX_BITSIZE_MODE_ANY_INT)
 		      && TREE_CODE (rhs) != INTEGER_CST
@@ -5404,7 +5436,8 @@ pass_store_merging::process_store (gassign *stmt)
 	      || !multiple_p (bitpos, BITS_PER_UNIT))
 	  && const_bitsize <= MAX_FIXED_MODE_SIZE)
 	{
-	  /* Bypass a conversion to the bit-field type.  */
+	  /* Bypass a conversion to the bit-field type, unless that would use
+	     an abnormal SSA name at the last store.  */
 	  auto assign = dyn_cast<gassign *> (def_stmt);
 	  if (!bit_not_p
 	      && assign
@@ -5412,7 +5445,8 @@ pass_store_merging::process_store (gassign *stmt)
 	    {
 	      tree rhs1 = gimple_assign_rhs1 (assign);
 	      if (TREE_CODE (rhs1) == SSA_NAME
-		  && INTEGRAL_TYPE_P (TREE_TYPE (rhs1)))
+		  && INTEGRAL_TYPE_P (TREE_TYPE (rhs1))
+		  && !SSA_NAME_OCCURS_IN_ABNORMAL_PHI (rhs1))
 		rhs = rhs1;
 	    }
 	  rhs_code = BIT_INSERT_EXPR;
