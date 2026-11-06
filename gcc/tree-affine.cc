@@ -1129,8 +1129,8 @@ debug_aff (aff_tree *val)
 }
 
 /* Computes address of the reference REF in ADDR.  The size of the accessed
-   location is stored to SIZE.  Returns the ultimate containing object to
-   which REF refers.  */
+   location is stored to SIZE, or -1 if the location is variably sized.
+   Returns the ultimate containing object to which REF refers.  */
 
 tree
 get_inner_reference_aff (tree ref, aff_tree *addr, poly_widest_int *size)
@@ -1158,15 +1158,21 @@ get_inner_reference_aff (tree ref, aff_tree *addr, poly_widest_int *size)
   aff_combination_const (&tmp, sizetype, bytepos);
   aff_combination_add (addr, &tmp);
 
-  *size = bits_to_bytes_round_up (bitpos + bitsize) - bytepos;
+  /* get_inner_reference returns -1 for a variably sized reference, which the
+     rounding below would turn into an empty access.  */
+  if (known_size_p (bitsize))
+    *size = bits_to_bytes_round_up (bitpos + bitsize) - bytepos;
+  else
+    *size = -1;
 
   return base;
 }
 
 /* Returns true if a region of size SIZE1 at position 0 and a region of
-   size SIZE2 at position DIFF cannot overlap.  If DIFF is not constant,
-   bound it using value ranges of its elements obtained from QUERY,
-   or from the range query of the current function if QUERY is NULL.  */
+   size SIZE2 at position DIFF cannot overlap.  A size of -1 means the region
+   has an unknown size, in which case it can extend arbitrarily far.  If DIFF
+   is not constant, bound it using value ranges of its elements obtained from
+   QUERY, or from the range query of the current function if QUERY is NULL.  */
 
 bool
 aff_comb_cannot_overlap_p (aff_tree *diff, const poly_widest_int &size1,
@@ -1183,12 +1189,12 @@ aff_comb_cannot_overlap_p (aff_tree *diff, const poly_widest_int &size1,
 	{
 	  /* The second object is before the first one, we succeed if the last
 	     element of the second object is before the start of the first one.  */
-	  return known_le (diff->offset + size2, 0);
+	  return known_size_p (size2) && known_le (diff->offset + size2, 0);
 	}
       else
 	{
 	  /* We succeed if the second object starts after the first one ends.  */
-	  return known_le (size1, diff->offset);
+	  return known_size_p (size1) && known_le (size1, diff->offset);
 	}
     }
 
@@ -1243,9 +1249,9 @@ aff_comb_cannot_overlap_p (aff_tree *diff, const poly_widest_int &size1,
     return false;
 
   if (known_ge (min_pos, 0))
-    return known_le (size1, min_pos);
+    return known_size_p (size1) && known_le (size1, min_pos);
   else if (known_le (max_pos, 0))
-    return known_le (max_pos + size2, 0);
+    return known_size_p (size2) && known_le (max_pos + size2, 0);
 
   return false;
 }
