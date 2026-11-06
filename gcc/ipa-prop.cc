@@ -3669,13 +3669,12 @@ ipa_compute_jump_functions_for_bb (struct ipa_func_body_info *fbi, basic_block b
 
 /* If REF is a memory access that loads a function pointer (but not a method
    pointer) from a RECORD_TYPE, return true and store the type of the RECORD to
-   *REC_TYPE and the byte offset of the field to *FLD_OFFSET.  Otherwise return
-   false.  OHS es the "other hand side" which is used to check type
-   compatibility with field in question, when possible.  */
+   *REC_TYPE, the byte offset of the field to *FLD_OFFSET and the FIELD_DECL, or
+   NULL_TREE if REF doesn't name it, to *FLD.  Otherwise return false.  */
 
 static bool
 is_func_ptr_from_record (tree ref, tree *rec_type, unsigned *fld_offset,
-			 tree ohs)
+			 tree *fld)
 {
   if (!POINTER_TYPE_P (TREE_TYPE (ref))
       || TREE_CODE (TREE_TYPE (TREE_TYPE (ref))) != FUNCTION_TYPE)
@@ -3684,15 +3683,6 @@ is_func_ptr_from_record (tree ref, tree *rec_type, unsigned *fld_offset,
   if (TREE_CODE (ref) == COMPONENT_REF
       && TREE_CODE (TREE_TYPE (TREE_OPERAND (ref, 0))) == RECORD_TYPE)
     {
-      gcc_assert (POINTER_TYPE_P (TREE_TYPE (ohs)));
-      ohs = TREE_TYPE (TREE_TYPE (ohs));
-      tree ftype = TREE_TYPE (TREE_OPERAND (ref, 1));
-      if (!POINTER_TYPE_P (ftype))
-	return false;
-      ftype = TREE_TYPE (ftype);
-      if (!types_compatible_p (ohs, ftype))
-	return false;
-
       tree tree_off = bit_position (TREE_OPERAND (ref, 1));
       if (!tree_fits_shwi_p (tree_off))
 	return false;
@@ -3704,6 +3694,7 @@ is_func_ptr_from_record (tree ref, tree *rec_type, unsigned *fld_offset,
 	return false;
       *rec_type = TREE_TYPE (TREE_OPERAND (ref, 0));
       *fld_offset = unit_offset;
+      *fld = TREE_OPERAND (ref, 1);
       return true;
     }
   else if (TREE_CODE (ref) == MEM_REF
@@ -3717,9 +3708,44 @@ is_func_ptr_from_record (tree ref, tree *rec_type, unsigned *fld_offset,
 	return false;
       *rec_type = TREE_TYPE (TREE_TYPE (TREE_OPERAND (ref, 0)));
       *fld_offset = unit_offset;
+      *fld = NULL_TREE;
       return true;
     }
   return false;
+}
+
+/* Return true if function type FNTYPE matches the target type of the function
+   pointer FLD_OFFSET bytes into record REC_TYPE.  FLD is the pointer's
+   FIELD_DECL if the caller knows it, otherwise NULL_TREE.
+
+   A store of a function and a call through a loaded pointer can be in different
+   translation units, and the call statement's type isn't available when the
+   speculative call is generated.  Requiring each of them to match the field
+   makes the target's signature match the call's without needing to compare the
+   two.  A type without a prototype doesn't say how many arguments there are, so
+   it can't match.  */
+
+static bool
+fntype_matches_record_field_p (tree fntype, tree rec_type, unsigned fld_offset,
+			       tree fld)
+{
+  if (!prototype_p (fntype))
+    return false;
+
+  if (!fld)
+    for (fld = TYPE_FIELDS (rec_type); fld; fld = DECL_CHAIN (fld))
+      if (TREE_CODE (fld) == FIELD_DECL
+	  && POINTER_TYPE_P (TREE_TYPE (fld))
+	  && TREE_CODE (TREE_TYPE (TREE_TYPE (fld))) == FUNCTION_TYPE
+	  && TREE_CODE (DECL_FIELD_OFFSET (fld)) == INTEGER_CST
+	  && (int_bit_position (fld)
+	      == (HOST_WIDE_INT) fld_offset * BITS_PER_UNIT))
+	break;
+  return (fld
+	  && POINTER_TYPE_P (TREE_TYPE (fld))
+	  && TREE_CODE (TREE_TYPE (TREE_TYPE (fld))) == FUNCTION_TYPE
+	  && prototype_p (TREE_TYPE (TREE_TYPE (fld)))
+	  && types_compatible_p (fntype, TREE_TYPE (TREE_TYPE (fld))));
 }
 
 /* If STMT looks like a statement loading a value from a member pointer formal
@@ -3898,10 +3924,12 @@ ipa_analyze_indirect_call_uses (struct ipa_func_body_info *fbi, gcall *call,
       cgraph_edge *cs = fbi->node->get_edge (call);
       cgraph_simple_indirect_info *sii =
 	as_a <cgraph_simple_indirect_info *> (cs->indirect_info);
-      tree rectype;
+      tree rectype, fld;
       unsigned fldoff;
       if (is_func_ptr_from_record (gimple_assign_rhs1 (def), &rectype, &fldoff,
-				   target))
+				   &fld)
+	  && fntype_matches_record_field_p (gimple_call_fntype (call), rectype,
+					    fldoff, fld))
 	{
 	  sii->fnptr_loaded_from_record = 1;
 	  sii->fld_offset = fldoff;
@@ -4175,10 +4203,11 @@ ipa_analyze_call_uses (struct ipa_func_body_info *fbi, gcall *call)
 }
 
 /* Store that that there was a store of FN to a record of type REC_TYPE and
-   FLD_OFFSET.  */
+   FLD_OFFSET.  FLD is the FIELD_DECL of the field if the caller knows it,
+   otherwise NULL_TREE.  */
 
 static void
-note_fnptr_in_record (tree rec_type, unsigned fld_offset, tree fn)
+note_fnptr_in_record (tree rec_type, unsigned fld_offset, tree fld, tree fn)
 {
   gcc_assert (TREE_CODE (fn) == FUNCTION_DECL);
   gcc_assert (TREE_CODE (rec_type) == RECORD_TYPE);
@@ -4197,6 +4226,12 @@ note_fnptr_in_record (tree rec_type, unsigned fld_offset, tree fn)
 	(*slot)->fn = nullptr;
       return;
     }
+
+  /* Storing a function with a different signature through a cast leaves the
+     field without a target that can be called directly.  */
+  if (!fntype_matches_record_field_p (TREE_TYPE (fn), rec_type, fld_offset,
+				      fld))
+    fn = NULL_TREE;
 
   slot = noted_fnptrs_in_records->find_slot (&repr, INSERT);
   *slot = ggc_cleared_alloc<noted_fnptr_store> ();
@@ -4291,11 +4326,11 @@ ipa_analyze_stmt_uses (struct ipa_func_body_info *fbi, gimple *stmt)
 	   && (TREE_CODE (TREE_OPERAND (gimple_assign_rhs1 (stmt), 0))
 	       == FUNCTION_DECL))
     {
-      tree rec_type;
+      tree rec_type, fld;
       unsigned fld_offset;
       if (is_func_ptr_from_record (gimple_assign_lhs (stmt), &rec_type,
-				   &fld_offset, gimple_assign_rhs1 (stmt)))
-	note_fnptr_in_record (rec_type, fld_offset,
+				   &fld_offset, &fld))
+	note_fnptr_in_record (rec_type, fld_offset, fld,
 			      TREE_OPERAND (gimple_assign_rhs1 (stmt), 0));
     }
 }
@@ -4594,7 +4629,7 @@ ipa_analyze_var_static_initializer (varpool_node *node)
       elt_offset = elt_offset / BITS_PER_UNIT;
       if (elt_offset > UINT_MAX)
 	continue;
-      note_fnptr_in_record (rec_type, elt_offset, TREE_OPERAND (val, 0));
+      note_fnptr_in_record (rec_type, elt_offset, index, TREE_OPERAND (val, 0));
     }
 }
 
@@ -7356,7 +7391,7 @@ ipa_prop_read_section (struct lto_file_decl_data *file_data, const char *data,
       tree rec_type = stream_read_tree (&ib_main, data_in);
       tree fn = stream_read_tree (&ib_main, data_in);
       unsigned fld_offset = (unsigned) streamer_read_uhwi (&ib_main);
-      note_fnptr_in_record (rec_type, fld_offset, fn);
+      note_fnptr_in_record (rec_type, fld_offset, NULL_TREE, fn);
     }
 
   lto_free_section_data (file_data, LTO_section_jump_functions, NULL, data,
