@@ -453,10 +453,18 @@ cp_stabilize_bitfield_reference (tree ref)
     case ARRAY_REF:
     case ARRAY_RANGE_REF:
     case ERROR_MARK:
-    case REALPART_EXPR:
-    case IMAGPART_EXPR:
     default:
       break;
+    case REALPART_EXPR:
+    case IMAGPART_EXPR:
+    case VIEW_CONVERT_EXPR:
+      /* stabilize_reference would look through these codes too, but it wraps
+	 a COMPOUND_EXPR below them in a SAVE_EXPR, which isn't an lvalue.  */
+      op1 = cp_stabilize_bitfield_reference (TREE_OPERAND (ref, 0));
+      if (op1 == TREE_OPERAND (ref, 0))
+	return ref;
+      return build1_loc (EXPR_LOCATION (ref), TREE_CODE (ref),
+			 TREE_TYPE (ref), op1);
     case COMPOUND_EXPR:
       op2 = cp_stabilize_bitfield_reference (TREE_OPERAND (ref, 1));
       if (op2 == TREE_OPERAND (ref, 1))
