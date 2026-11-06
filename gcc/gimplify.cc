@@ -6326,6 +6326,19 @@ ctor_copied_flexible_array_data_p (tree init, tree room, bool *past_elt_p)
   return copied_p;
 }
 
+/* Return the initializer of DECL, the object of a compound literal, if it can
+   stand in for the value of the literal.  The initializer of a static literal
+   can't if it holds data for a flexible array member.  */
+
+static tree
+compound_literal_value_init (tree decl)
+{
+  tree init = DECL_INITIAL (decl);
+  if (init && ctor_flexible_array_data_p (init))
+    return NULL_TREE;
+  return init;
+}
+
 /* Optimize embedded COMPOUND_LITERAL_EXPRs within a CONSTRUCTOR,
    return a new CONSTRUCTOR if something changed.  */
 
@@ -6346,7 +6359,7 @@ optimize_compound_literals_in_ctor (tree orig_ctor)
 	{
 	  tree decl_s = COMPOUND_LITERAL_EXPR_DECL_EXPR (value);
 	  tree decl = DECL_EXPR_DECL (decl_s);
-	  tree init = DECL_INITIAL (decl);
+	  tree init = compound_literal_value_init (decl);
 
 	  if (!TREE_ADDRESSABLE (value)
 	      && !TREE_ADDRESSABLE (decl)
@@ -7165,7 +7178,7 @@ gimplify_modify_expr_rhs (tree *expr_p, tree *from_p, tree *to_p,
 	    tree complit = TREE_OPERAND (*expr_p, 1);
 	    tree decl_s = COMPOUND_LITERAL_EXPR_DECL_EXPR (complit);
 	    tree decl = DECL_EXPR_DECL (decl_s);
-	    tree init = DECL_INITIAL (decl);
+	    tree init = compound_literal_value_init (decl);
 
 	    /* struct T x = (struct T) { 0, 1, 2 } can be optimized
 	       into struct T x = { 0, 1, 2 } if the address of the

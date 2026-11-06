@@ -14,7 +14,7 @@ static const struct P##_f P##_s = { 5, __VA_ARGS__ };			\
 __attribute__((noipa)) struct P##_n					\
 P##_1 (int x)								\
 {									\
-  return (struct P##_n) { x, P##_c, 2 };					\
+  return (struct P##_n) { x, P##_c, 2 };				\
 }									\
 									\
 __attribute__((noipa)) struct P##_n					\
@@ -38,7 +38,7 @@ P##_4 (struct P##_f *p)							\
 }									\
 									\
 __attribute__((noipa)) void						\
-P##_check (const struct P##_f *p)						\
+P##_check (const struct P##_f *p)					\
 {									\
   const __SIZE_TYPE__ start = __builtin_offsetof (struct P##_f, d);	\
   if (p->c != 5								\

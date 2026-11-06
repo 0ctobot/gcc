@@ -24,7 +24,8 @@ struct N { int z; union U u; int e; };
 struct NS { int z; struct S s; int e; };
 struct NW { int z; union W w; int e; };
 
-static const union U2 u2 = { .t = { { &g[1], 1 }, { &g[2], 2 }, { &g[3], 3 } } };
+static const union U2 u2
+  = { .t = { { &g[1], 1 }, { &g[2], 2 }, { &g[3], 3 } } };
 static const union U u = { .t = { { &g[1], 1 }, { &g[2], 2 }, { &g[3], 3 } } };
 static const union Z z = { .p = { &g[1], &g[2], 0, &g[3] } };
 static const struct S s = { "abc", { { 3, &g[1] }, { 4, &g[2] } } };

@@ -12849,17 +12849,22 @@ init_flexible_array_data (tree init, tree *end)
 /* Return true if INIT, which initializes a nested struct or union, holds data
    for a flexible array member that can't stay there.  TYPE is the type of the
    struct or union.  FIELD is the member that INIT initializes, or NULL_TREE if
-   that's an array element.  */
+   that's an array element.  BRACED_P is true if INIT is a brace-enclosed list
+   rather than a compound literal.  A literal that initializes an object with
+   static storage is handled as if it were the list it contains.  */
 
 static bool
-invalid_flexible_array_data_p (tree type, tree field, tree init)
+invalid_flexible_array_data_p (tree type, tree field, tree init, bool braced_p)
 {
   tree end;
   tree data = init_flexible_array_data (init, &end);
-  /* pop_init_level rejects nested data in braces, whose size isn't known yet.
-     Data with a complete type is part of a copied object.  */
-  if (!data || !end)
+  if (!data)
     return false;
+
+  /* pop_init_level rejects nested data in braces, and did so already for a
+     list.  Data with a complete type is part of a copied object.  */
+  if (!end)
+    return !braced_p;
 
   /* A string doesn't get to pop_init_level.  At the end of the object it can
      have any size since the object gets the room for it.  In front of another
@@ -12930,6 +12935,7 @@ output_init_element (location_t loc, tree value, tree origtype,
 		     TYPE_MAIN_VARIANT (type)))
     value = array_to_pointer_conversion (input_location, value);
 
+  bool braced_p = TREE_CODE (strip_init_conversions (value)) == CONSTRUCTOR;
   if (TREE_CODE (value) == COMPOUND_LITERAL_EXPR
       && require_constant_value && pending)
     {
@@ -13026,7 +13032,7 @@ output_init_element (location_t loc, tree value, tree origtype,
       && invalid_flexible_array_data_p (type,
 					TREE_CODE (constructor_type)
 					== ARRAY_TYPE ? NULL_TREE : field,
-					new_value))
+					new_value, braced_p))
     {
       error_init (loc, "initialization of flexible array member in a nested "
 		  "context");

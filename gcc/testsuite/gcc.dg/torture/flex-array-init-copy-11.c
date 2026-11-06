@@ -4,13 +4,15 @@
 /* { dg-do run } */
 /* { dg-options "-std=gnu11" } */
 
+#define PTR sizeof (int *)
+
 static int g[4];
 
 struct T { int *p; int x; };
 struct __attribute__((aligned (16))) F { int c; struct T d[]; };
 struct O { int *q; int y; };
-union U { struct T t[]; struct O o; char pad[sizeof (struct T) + sizeof (int *)]; };
-union __attribute__((packed)) P { int *p[]; char pad[2 * sizeof (int *) + 1]; };
+union U { struct T t[]; struct O o; char pad[sizeof (struct T) + PTR]; };
+union __attribute__((packed)) P { int *p[]; char pad[2 * PTR + 1]; };
 
 static const struct F f = { 1, { { &g[1], 7 }, { &g[2], 8 }, { &g[3], 9 } } };
 static const union U u = { .t = { { &g[1], 1 }, { &g[2], 2 }, { &g[3], 3 } } };

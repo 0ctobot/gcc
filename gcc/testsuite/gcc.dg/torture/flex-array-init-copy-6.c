@@ -5,12 +5,14 @@
 /* { dg-do compile } */
 /* { dg-options "-std=gnu11" } */
 
+#define PTR sizeof (int *)
+
 static int g[4];
 
 struct T { int *p; int x; };
 struct O { int *q; int y; };
-union U { struct T t[]; struct O o; char pad[sizeof (struct T) + sizeof (int *)]; };
-union __attribute__ ((packed)) P { int *p[]; char pad[2 * sizeof (int *) + 1]; };
+union U { struct T t[]; struct O o; char pad[sizeof (struct T) + PTR]; };
+union __attribute__ ((packed)) P { int *p[]; char pad[2 * PTR + 1]; };
 struct N { int z; union U u; };
 
 static const union U u = { .t = { { &g[1], 1 }, { &g[2], 2 } } };
