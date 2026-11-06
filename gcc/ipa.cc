@@ -817,13 +817,16 @@ ipa_discover_variable_flags (void)
 			    &explicit_refs);
 	if (!explicit_refs)
 	  continue;
-	if (!address_taken)
+	/* Keep the bit on a variable with aliases.  A later pass that forms an
+	   address itself, such as ivopts, only sets it on the name that it
+	   uses, and the alias oracle would then conclude from the clear bit of
+	   another name that the pointer can't reach the variable.  */
+	if (!address_taken && !vnode->has_aliases_p ())
 	  {
 	    if (TREE_ADDRESSABLE (vnode->decl) && dump_file)
 	      fprintf (dump_file, " %s (non-addressable)",
 		       vnode->dump_name ());
-	    vnode->call_for_symbol_and_aliases (clear_addressable_bit, NULL,
-					        true);
+	    clear_addressable_bit (vnode, NULL);
 	  }
 	if (!address_taken && !written
 	    /* Making variable in explicit section readonly can cause section
