@@ -9755,10 +9755,12 @@ finish_struct (location_t loc, tree t, tree fieldlist, tree attributes,
       bool is_last_field = (DECL_CHAIN (x) == NULL_TREE)
 			    || (TREE_CODE (t) == UNION_TYPE);
 
+      /* Even an erroneous field needs its context, since an initializer can
+	 look up the place of any field in the type.  */
+      DECL_CONTEXT (x) = t;
+
       if (TREE_TYPE (x) == error_mark_node)
 	continue;
-
-      DECL_CONTEXT (x) = t;
 
       tree t1 = strip_array_types (TREE_TYPE (x));
       /* If any field is const, the structure type is pseudo-const.  */
