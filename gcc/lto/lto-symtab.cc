@@ -308,6 +308,31 @@ warn_type_compatibility_p (tree prevailing_type, tree type,
   return lev;
 }
 
+/* Return true if an initializer can make an object larger than its type TYPE
+   since it has data for a flexible array member.  The member can also be in a
+   nested structure or union, or in an element of an array.  */
+
+static bool
+flexible_array_data_p (const_tree type)
+{
+  switch (TREE_CODE (type))
+    {
+    case ARRAY_TYPE:
+      return !TYPE_SIZE (type) || flexible_array_data_p (TREE_TYPE (type));
+
+    case RECORD_TYPE:
+    case UNION_TYPE:
+      for (tree field = TYPE_FIELDS (type); field; field = DECL_CHAIN (field))
+	if (TREE_CODE (field) == FIELD_DECL
+	    && flexible_array_data_p (TREE_TYPE (field)))
+	  return true;
+      return false;
+
+    default:
+      return false;
+    }
+}
+
 /* Merge two variable or function symbol table entries PREVAILING and ENTRY.
    Return false if the symbols are not fully compatible and a diagnostic
    should be emitted.  */
@@ -372,6 +397,11 @@ lto_symtab_merge (symtab_node *prevailing, symtab_node *entry)
 	  return false;
 
 	tree type = TREE_TYPE (decl);
+
+	/* The declaration doesn't tell how much data the initializer has for a
+	   flexible array member.  */
+	if (flexible_array_data_p (type))
+	  return true;
 
 	/* For record type, check for array at the end of the structure.  */
 	if (TREE_CODE (type) == RECORD_TYPE)

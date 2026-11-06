@@ -5618,6 +5618,24 @@ add_flexible_array_elts_to_size (tree decl, tree init)
 			  TYPE_SIZE_UNIT (type));
 	}
     }
+  else if (RECORD_OR_UNION_TYPE_P (TREE_TYPE (decl))
+	   && TYPE_INCLUDES_FLEXARRAY (TREE_TYPE (decl)))
+    {
+      /* A string can also initialize the flexible array member of a struct or
+	 union nested at the end of the DECL.  Make the DECL big enough for
+	 it.  */
+      tree end;
+      tree data = init_flexible_array_data (init, &end);
+      if (data && TREE_CODE (data) == STRING_CST)
+	{
+	  DECL_SIZE_UNIT (decl)
+	    = size_binop (MAX_EXPR, DECL_SIZE_UNIT (decl), end);
+	  DECL_SIZE (decl)
+	    = size_binop (MULT_EXPR,
+			  fold_convert (bitsizetype, DECL_SIZE_UNIT (decl)),
+			  bitsize_unit_node);
+	}
+    }
 }
 
 /* Decode a "typename", such as "int **", returning a ..._TYPE node.

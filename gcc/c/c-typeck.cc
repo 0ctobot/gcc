@@ -12666,6 +12666,79 @@ find_init_member (tree field, struct obstack * braced_init_obstack)
   return NULL_TREE;
 }
 
+/* Return the data that INIT, the initializer of a struct or union, holds for a
+   flexible array member, or NULL_TREE if there's none.  When several members
+   have data, return the data of the last one.  It ends last too, since data in
+   front of another member has to fit there.  If the data is a string, set *END
+   to the offset of its end from the start of the struct or union.  */
+
+tree
+init_flexible_array_data (tree init, tree *end)
+{
+  init = strip_init_conversions (init);
+  if (TREE_CODE (init) != CONSTRUCTOR)
+    return NULL_TREE;
+
+  for (unsigned ix = CONSTRUCTOR_NELTS (init); ix-- > 0;)
+    {
+      tree field = CONSTRUCTOR_ELT (init, ix)->index;
+      tree val = CONSTRUCTOR_ELT (init, ix)->value;
+      tree data = NULL_TREE;
+      if (field
+	  && TREE_CODE (field) == FIELD_DECL
+	  && flexible_array_member_type_p (TREE_TYPE (field)))
+	{
+	  if (TREE_CODE (val) != CONSTRUCTOR || CONSTRUCTOR_NELTS (val))
+	    data = val;
+	  if (data && TREE_CODE (data) == STRING_CST)
+	    *end = size_int (TREE_STRING_LENGTH (data));
+	}
+      else
+	data = init_flexible_array_data (val, end);
+      if (data)
+	{
+	  if (TREE_CODE (data) == STRING_CST
+	      && field
+	      && TREE_CODE (field) == FIELD_DECL)
+	    *end = size_binop (PLUS_EXPR, byte_position (field), *end);
+	  return data;
+	}
+    }
+  return NULL_TREE;
+}
+
+/* Return true if INIT, which initializes a nested struct or union, holds a
+   string for a flexible array member that can't stay there.  TYPE is the type
+   of the struct or union.  FIELD is the member that INIT initializes, or
+   NULL_TREE if that's an array element.  pop_init_level rejects nested data in
+   braces, but a string doesn't get there.  */
+
+static bool
+invalid_flexible_array_data_p (tree type, tree field, tree init)
+{
+  tree end;
+  tree data = init_flexible_array_data (init, &end);
+  if (!data || TREE_CODE (data) != STRING_CST)
+    return false;
+
+  /* At the end of the object the string can have any size since the object gets
+     the room for it.  In front of another member it has to fit, as it can in a
+     big enough union.  The same goes for each element of an array, which has a
+     fixed size.  */
+  tree room = TYPE_SIZE_UNIT (type);
+  if (field)
+    {
+      tree next = DECL_CHAIN (field);
+      if (!next || TREE_CODE (DECL_CONTEXT (field)) != RECORD_TYPE)
+	return false;
+      room = size_binop (MINUS_EXPR, byte_position (next),
+			 byte_position (field));
+    }
+  return (TREE_CODE (room) != INTEGER_CST
+	  || TREE_CODE (end) != INTEGER_CST
+	  || tree_int_cst_lt (room, end));
+}
+
 /* "Output" the next constructor element.
    At top level, really output it to assembler code now.
    Otherwise, collect it in a list from which we will make a CONSTRUCTOR.
@@ -12798,6 +12871,19 @@ output_init_element (location_t loc, tree value, tree origtype,
 			     require_constant_value, require_constexpr_value);
   if (new_value == error_mark_node)
     {
+      constructor_erroneous = 1;
+      return;
+    }
+  if (pending
+      && RECORD_OR_UNION_TYPE_P (type)
+      && TYPE_INCLUDES_FLEXARRAY (type)
+      && invalid_flexible_array_data_p (type,
+					TREE_CODE (constructor_type)
+					== ARRAY_TYPE ? NULL_TREE : field,
+					new_value))
+    {
+      error_init (loc, "initialization of flexible array member in a nested "
+		  "context");
       constructor_erroneous = 1;
       return;
     }
