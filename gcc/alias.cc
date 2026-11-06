@@ -683,7 +683,7 @@ component_uses_parent_alias_set_from (const_tree t)
    access everything and thus the reference has to be assigned
    alias-set zero.  */
 
-static bool
+bool
 ref_all_alias_ptr_type_p (const_tree t)
 {
   return (VOID_TYPE_P (TREE_TYPE (t))

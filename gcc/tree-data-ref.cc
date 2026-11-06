@@ -3602,6 +3602,116 @@ dr_access_fns_separate_p (struct data_reference *a, struct data_reference *b,
   return true;
 }
 
+/* Return true if the index of the ARRAY_REF REF, whose access function is FN,
+   stays within the declared bounds of the array in every iteration.  */
+
+static bool
+dr_index_within_bounds_p (tree ref, tree fn)
+{
+  tree low = array_ref_low_bound (ref);
+  tree high = array_ref_up_bound (ref);
+  if (TREE_CODE (low) != INTEGER_CST
+      || !high
+      || TREE_CODE (high) != INTEGER_CST)
+    return false;
+
+  /* Add up how far each loop can move the index away from its initial value in
+     either direction.  The step of an index that counts down in an unsigned
+     type is a large number, which has the same effect as the negative number
+     with the same bits as long as the index doesn't wrap.  */
+  tree type = TREE_TYPE (fn);
+  widest_int min = 0;
+  widest_int max = 0;
+  for (; TREE_CODE (fn) == POLYNOMIAL_CHREC; fn = CHREC_LEFT (fn))
+    {
+      widest_int niter;
+      tree step = CHREC_RIGHT (fn);
+      if (TREE_CODE (step) != INTEGER_CST
+	  || !max_loop_iterations (get_chrec_loop (fn), &niter))
+	return false;
+      widest_int move = niter * widest_int::from (wi::to_wide (step), SIGNED);
+      if (wi::neg_p (move))
+	min += move;
+      else
+	max += move;
+    }
+
+  int_range_max r;
+  if (!INTEGRAL_TYPE_P (TREE_TYPE (fn))
+      || !get_range_query (cfun)->range_of_expr (r, fn)
+      || r.undefined_p ())
+    return false;
+
+  min += widest_int::from (r.lower_bound (), TYPE_SIGN (r.type ()));
+  max += widest_int::from (r.upper_bound (), TYPE_SIGN (r.type ()));
+  return (wi::fits_to_tree_p (min, type)
+	  && wi::fits_to_tree_p (max, type)
+	  && min >= wi::to_widest (low)
+	  && max <= wi::to_widest (high));
+}
+
+/* Return true if REF may go past the end of a structure through an index that
+   isn't known to stay within the bounds of the structure's trailing array.
+   REF has an unconstrained base, so ACCESS_FNS has an access function for each
+   of its components, starting with the outermost one.  */
+
+static bool
+dr_ref_may_exceed_struct_p (tree ref, const vec<tree> &access_fns)
+{
+  for (unsigned int i = 0; handled_component_p (ref); ++i)
+    {
+      tree object = TREE_OPERAND (ref, 0);
+      if (TREE_CODE (ref) == ARRAY_REF
+	  && TREE_CODE (object) == COMPONENT_REF
+	  && array_ref_flexible_size_p (object)
+	  && !dr_index_within_bounds_p (ref, access_fns[i]))
+	return true;
+      ref = object;
+    }
+  return false;
+}
+
+/* The final access function of an unconstrained base counts bytes from the
+   pointer being dereferenced, and the subscript tests only compare where
+   accesses start, without any notion of how many bytes each one covers.  Two
+   start addresses that never coincide can therefore get reported as independent
+   even when the accessed bytes overlap, e.g., an 8-byte load at P + 20 * I and
+   an 8-byte store at P + 20 * I + 16 share 4 bytes in the following iteration.
+   The same evolution in both references likewise yields just a distance of 0
+   when the stride is smaller than the access.
+
+   Return true if those access functions in INDICES_A and INDICES_B, the indices
+   in use for A and B, only ever select objects of the base type that are either
+   identical or fully disjoint, which makes the subscript tests exact for them.
+   USE_ALT_INDICES is true for the fallback to whole addresses, which has the
+   same problem.  */
+
+static bool
+dr_base_evolutions_disjoint_p (struct data_reference *a,
+			       struct data_reference *b,
+			       struct indices *indices_a,
+			       struct indices *indices_b, bool use_alt_indices)
+{
+  /* The size of the base type says nothing about the extent of an access that
+     runs past the end of it.  The fallback to whole addresses can still handle
+     this since its base type is the type of the reference.  */
+  if (!use_alt_indices
+      && (dr_ref_may_exceed_struct_p (DR_REF (a), indices_a->access_fns)
+	  || dr_ref_may_exceed_struct_p (DR_REF (b), indices_b->access_fns)))
+    return false;
+
+  auto_vec<dr_outer_dim, 1> dims_a, dims_b;
+  if (!dr_collect_outer_dims (DR_REF (a), indices_a->access_fns,
+			      indices_a->access_fns.length () - 1, true,
+			      indices_a->base_object, &dims_a)
+      || !dr_collect_outer_dims (DR_REF (b), indices_b->access_fns,
+				 indices_b->access_fns.length () - 1, true,
+				 indices_b->base_object, &dims_b))
+    return false;
+
+  return dr_outer_dims_disjoint_p (dims_a[0], dims_b[0]);
+}
+
 /* Initialize a data dependence relation RES in LOOP_NEST.  USE_ALT_INDICES
    is true when the main indices of A and B were not comparable so we try again
    with alternate indices computed on an indirect reference.  */
@@ -3862,10 +3972,13 @@ initialize_data_dependence_relation (struct data_dependence_relation *res,
   /* Stop relying on the access functions if the enclosing objects could
      partially overlap, so that the dependence comes from the addresses.  */
   if (same_base_p
-      && !use_alt_indices
-      && !dr_access_fns_separate_p (a, b, indices_a, indices_b,
-				    full_seq.start_a, full_seq.start_b,
-				    full_seq.length))
+      && ((indices_a->unconstrained_base
+	   && !dr_base_evolutions_disjoint_p (a, b, indices_a, indices_b,
+					      use_alt_indices))
+	  || (!use_alt_indices
+	      && !dr_access_fns_separate_p (a, b, indices_a, indices_b,
+					    full_seq.start_a, full_seq.start_b,
+					    full_seq.length))))
     full_seq.length = 0;
 
   /* Punt if we didn't find a suitable sequence.  */
@@ -3911,8 +4024,9 @@ initialize_data_dependence_relation (struct data_dependence_relation *res,
   if (!same_base_p)
     {
       /* Partial overlap is possible for different bases when strict aliasing
-	 is not in effect.  It's also possible if either base involves a union
-	 access; e.g. for:
+	 is not in effect or doesn't bind one of the accesses (e.g., one to a
+	 type with the may_alias attribute).  It's also possible if either base
+	 involves a union access; e.g. for:
 
 	   struct s1 { int a[2]; };
 	   struct s2 { struct s1 b; int c; };
@@ -3923,6 +4037,8 @@ initialize_data_dependence_relation (struct data_dependence_relation *res,
 	 "p->g.e" (base "p->g") and might partially overlap the s1 at
 	 "q->g.e" (base "q->g").  */
       if (!flag_strict_aliasing
+	  || ref_all_alias_ptr_type_p (reference_alias_ptr_type (DR_REF (a)))
+	  || ref_all_alias_ptr_type_p (reference_alias_ptr_type (DR_REF (b)))
 	  || ref_contains_union_access_p (full_seq.object_a)
 	  || ref_contains_union_access_p (full_seq.object_b))
 	{
