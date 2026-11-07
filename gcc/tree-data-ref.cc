@@ -5595,6 +5595,104 @@ analyze_miv_subscript (tree chrec_a,
     fprintf (dump_file, ")\n");
 }
 
+/* The number of dominators of a loop header that loop_guard_excludes_zero_p
+   looks at.  */
+#define MAX_GUARD_BLOCKS 16
+
+/* Return true if a condition that guards LOOP compares VALUE with a constant
+   and thereby rules out that VALUE is zero.  This gets called for each pair of
+   references, so it ignores all other conditions rather than fold them like
+   simplify_using_initial_conditions does.  */
+
+static bool
+loop_guard_excludes_zero_p (class loop *loop, tree value)
+{
+  /* Look through conversions that don't lose any bits.  */
+  while (CONVERT_EXPR_P (value)
+	 && INTEGRAL_TYPE_P (TREE_TYPE (TREE_OPERAND (value, 0)))
+	 && (TYPE_PRECISION (TREE_TYPE (value))
+	     >= TYPE_PRECISION (TREE_TYPE (TREE_OPERAND (value, 0)))))
+    value = TREE_OPERAND (value, 0);
+  if (TREE_CODE (value) != SSA_NAME)
+    return false;
+
+  basic_block bb = loop->header;
+  for (unsigned int i = 0;
+       i < MAX_GUARD_BLOCKS && bb != ENTRY_BLOCK_PTR_FOR_FN (cfun);
+       ++i, bb = get_immediate_dominator (CDI_DOMINATORS, bb))
+    {
+      if (!single_pred_p (bb))
+	continue;
+      edge e = single_pred_edge (bb);
+      gcond *cond = safe_dyn_cast <gcond *> (*gsi_last_bb (e->src));
+      if (!cond
+	  || gimple_cond_lhs (cond) != value
+	  || TREE_CODE (gimple_cond_rhs (cond)) != INTEGER_CST)
+	continue;
+      tree_code code = gimple_cond_code (cond);
+      if (e->flags & EDGE_FALSE_VALUE)
+	code = invert_tree_comparison (code, false);
+      if (integer_zerop (fold_build2 (code, boolean_type_node,
+				      build_zero_cst (TREE_TYPE (value)),
+				      gimple_cond_rhs (cond))))
+	return true;
+    }
+  return false;
+}
+
+/* Return true if the step of the access function CHREC, which isn't constant,
+   may be zero.  The step doesn't change in the loop of CHREC, so the conditions
+   that guard the loop apply to it.  */
+
+static bool
+dr_step_may_be_zero_p (tree chrec)
+{
+  tree step = CHREC_RIGHT (chrec);
+  if (!INTEGRAL_TYPE_P (TREE_TYPE (step)) || !cfun)
+    return true;
+
+  int_range_max r;
+  range_query *query = get_range_query (cfun);
+  class loop *loop = (current_loops
+		      ? get_loop (cfun, CHREC_VARIABLE (chrec)) : NULL);
+  bool preheader_p = (loop
+		      && loops_state_satisfies_p (LOOPS_HAVE_PREHEADERS)
+		      && !loops_state_satisfies_p
+			    (LOOPS_MAY_HAVE_MULTIPLE_LATCHES));
+  bool known;
+  if (preheader_p)
+    known = query->range_on_edge (r, loop_preheader_edge (loop), step);
+  else
+    known = query->range_of_expr (r, step);
+  if (known
+      && !r.undefined_p ()
+      && !r.contains_p (wi::zero (TYPE_PRECISION (r.type ()))))
+    return false;
+
+  /* The range on the preheader edge only reflects the guards of the loop if the
+     pass has enabled a ranger.  Most of the loop passes don't, so look at the
+     guards themselves.  */
+  return (!preheader_p
+	  || !dom_info_available_p (CDI_DOMINATORS)
+	  || !loop_guard_excludes_zero_p (loop, step));
+}
+
+/* Return true if a step of a dimension whose access functions are the same in
+   two references may make that dimension select the same element in two
+   different iterations, which is the case for a step that isn't constant and
+   may be zero.  The subscript tests take the references to meet in the same
+   iteration only, which a zero step makes false.  */
+
+static bool
+dr_same_dim_step_may_be_zero_p (tree fn)
+{
+  for (; TREE_CODE (fn) == POLYNOMIAL_CHREC; fn = CHREC_LEFT (fn))
+    if (TREE_CODE (CHREC_RIGHT (fn)) != INTEGER_CST
+	&& dr_step_may_be_zero_p (fn))
+      return true;
+  return false;
+}
+
 /* Determines the iterations for which CHREC_A is equal to CHREC_B in
    with respect to LOOP_NEST.  OVERLAP_ITERATIONS_A and
    OVERLAP_ITERATIONS_B are initialized with two functions that
@@ -5603,6 +5701,9 @@ analyze_miv_subscript (tree chrec_a,
    Remark: For an integer k >= 0, the following equality is true:
 
    CHREC_A (OVERLAP_ITERATIONS_A (k)) == CHREC_B (OVERLAP_ITERATIONS_B (k)).
+
+   ALL_SAME_P says whether every subscript of the dependence relation has the
+   same access functions in both references.
 */
 
 static void
@@ -5610,7 +5711,8 @@ analyze_overlapping_iterations (tree chrec_a,
 				tree chrec_b,
 				conflict_function **overlap_iterations_a,
 				conflict_function **overlap_iterations_b,
-				tree *last_conflicts, class loop *loop_nest)
+				tree *last_conflicts, class loop *loop_nest,
+				bool all_same_p)
 {
   unsigned int lnn = loop_nest->num;
 
@@ -5633,6 +5735,21 @@ analyze_overlapping_iterations (tree chrec_a,
     {
       dependence_stats.num_subscript_undetermined++;
 
+      *overlap_iterations_a = conflict_fn_not_known ();
+      *overlap_iterations_b = conflict_fn_not_known ();
+    }
+
+  /* Two of the same chrec that are affine overlap in the same iteration, but
+     with a step that may be zero, they overlap in every pair of iterations.
+     The distance of zero would then conflict with what another subscript
+     says, which proves nothing.  When every subscript is the same, a zero
+     distance is all there is, and it's up to the user of the relation to
+     deal with a zero step, like the vectorizer does with a run-time check.  */
+  else if (!all_same_p
+	   && eq_evolutions_p (chrec_a, chrec_b)
+	   && dr_same_dim_step_may_be_zero_p (chrec_a))
+    {
+      dependence_stats.num_subscript_undetermined++;
       *overlap_iterations_a = conflict_fn_not_known ();
       *overlap_iterations_b = conflict_fn_not_known ();
     }
@@ -6210,6 +6327,15 @@ subscript_dependence_tester_1 (struct data_dependence_relation *ddr,
   tree last_conflicts;
   struct subscript *subscript;
   tree res = NULL_TREE;
+  bool all_same_p = true;
+
+  for (i = 0; DDR_SUBSCRIPTS (ddr).iterate (i, &subscript); i++)
+    if (!eq_evolutions_p (SUB_ACCESS_FN (subscript, a_index),
+			  SUB_ACCESS_FN (subscript, b_index)))
+      {
+	all_same_p = false;
+	break;
+      }
 
   for (i = 0; DDR_SUBSCRIPTS (ddr).iterate (i, &subscript); i++)
     {
@@ -6218,7 +6344,7 @@ subscript_dependence_tester_1 (struct data_dependence_relation *ddr,
       analyze_overlapping_iterations (SUB_ACCESS_FN (subscript, a_index),
 				      SUB_ACCESS_FN (subscript, b_index),
 				      &overlaps_a, &overlaps_b,
-				      &last_conflicts, loop_nest);
+				      &last_conflicts, loop_nest, all_same_p);
 
       if (SUB_CONFLICTS_IN_A (subscript))
 	free_conflict_function (SUB_CONFLICTS_IN_A (subscript));
@@ -6287,7 +6413,9 @@ dist_vectors_agree_p (const struct data_dependence_relation *ddr,
 /* Set VARIES[I] for each loop I of the nest of DDR in which CHREC has an
    evolution part, as evolution_part_in_loop_num finds it, walking CHREC
    once.  The nest is a chain of loops at consecutive depths, as
-   find_loop_nest builds it, so loop I is at the depth of loop 0 plus I.  */
+   find_loop_nest builds it, so loop I is at the depth of loop 0 plus I.
+   Skip an evolution whose step isn't constant and may be zero, since every
+   iteration of the loop accesses the same element then.  */
 
 static void
 mark_evolving_loops (const struct data_dependence_relation *ddr, tree chrec,
@@ -6302,7 +6430,11 @@ mark_evolving_loops (const struct data_dependence_relation *ddr, tree chrec,
     {
       class loop *loop = get_chrec_loop (chrec);
       unsigned i = loop_depth (loop) - depth0;
-      if (i < n && DDR_LOOP_NEST (ddr)[i] == loop)
+      if (i < n
+	  && DDR_LOOP_NEST (ddr)[i] == loop
+	  && !(*varies)[i]
+	  && (TREE_CODE (CHREC_RIGHT (chrec)) == INTEGER_CST
+	      || !dr_step_may_be_zero_p (chrec)))
 	(*varies)[i] = true;
     }
 }
@@ -6322,15 +6454,16 @@ enum free_loop_distances
 
 /* Return whether the distance vectors of DDR miss distances because of a
    free loop, a loop of the nest that contains both references and in
-   which no compared access function evolves, so that the dependence can
-   have any distance in it.  The vectors give a free loop a distance of
-   its own only when it is the only free loop and lies outside every loop
-   the subscripts constrain, and the vectors agree in the loops the
-   subscripts constrain.  Otherwise its distance is taken as zero, which
-   misses the distances of opposite signs in it and in another free loop
-   or in a loop with a nonzero distance.  Set FREE_LOOPS[I] when loop I of
-   the nest is free and VARIES[I] when a compared access function evolves
-   in it; both have room for DDR_NB_LOOPS (DDR) elements.  */
+   which no compared access function evolves (or may not evolve, with a
+   step that's only known at run time), so that the dependence can have any
+   distance in it.  The vectors give a free loop a distance of its own only
+   when it is the only free loop and lies outside every loop the subscripts
+   constrain, and the vectors agree in the loops the subscripts constrain.
+   Otherwise its distance is taken as zero, which misses the distances of
+   opposite signs in it and in another free loop or in a loop with a
+   nonzero distance.  Set FREE_LOOPS[I] when loop I of the nest is free and
+   VARIES[I] when a compared access function evolves in it; both have room
+   for DDR_NB_LOOPS (DDR) elements.  */
 
 static enum free_loop_distances
 check_free_loop_distances (const struct data_dependence_relation *ddr,
