@@ -22,6 +22,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "system.h"
 #include "coretypes.h"
 #include "backend.h"
+#include "rtl.h"
 #include "tree.h"
 #include "gimple.h"
 #include "tree-pass.h"
@@ -1020,6 +1021,21 @@ back_propagate_equivalences (tree lhs, edge e,
     bitmap_set_bit (names_without_foldable_uses, version);
 }
 
+/* Return an estimate of what it costs to compute the value that STMT defines.
+   An inline asm counts with all of its lines, unlike in estimate_num_insns,
+   which only counts what the asm adds to the code of the function.  */
+
+static int
+value_cost (gimple *stmt)
+{
+  gasm *asm_stmt = dyn_cast <gasm *> (stmt);
+  if (!asm_stmt)
+    return estimate_num_insns (stmt, &eni_size_weights);
+  if (gimple_asm_inline_p (asm_stmt))
+    return 1;
+  return MAX (1, asm_str_count (gimple_asm_string (asm_stmt)));
+}
+
 /* Record into CONST_AND_COPIES and AVAIL_EXPRS_STACK any equivalences implied
    by traversing edge E (which are cached in E->aux).
 
@@ -1062,10 +1078,10 @@ record_temporary_equivalences (edge e,
 	  if (TREE_CODE (lhs) == SSA_NAME && TREE_CODE (rhs) == SSA_NAME)
 	    {
 	      gimple *rhs_def = SSA_NAME_DEF_STMT (rhs);
-	      int rhs_cost = estimate_num_insns (rhs_def, &eni_size_weights);
+	      int rhs_cost = value_cost (rhs_def);
 
 	      gimple *lhs_def = SSA_NAME_DEF_STMT (lhs);
-	      int lhs_cost = estimate_num_insns (lhs_def, &eni_size_weights);
+	      int lhs_cost = value_cost (lhs_def);
 
 	      if (rhs_cost > lhs_cost)
 	        record_equality (rhs, lhs, const_and_copies);
