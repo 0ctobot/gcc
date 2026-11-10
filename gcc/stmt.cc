@@ -1213,6 +1213,20 @@ emit_case_dispatch_table (tree index_expr, tree index_type,
   profile_probability new_default_prob = conditional_probability (default_prob,
 								  base);
 
+  /* See if some value in the range of the table has no case.  */
+  unsigned HOST_WIDE_INT covered = 0;
+  for (unsigned j = 0; j < case_list.length (); j++)
+    covered += tree_to_uhwi (fold_build2 (MINUS_EXPR, index_type,
+					  case_list[j].m_high,
+					  case_list[j].m_low)) + 1;
+  if (covered <= tree_to_uhwi (range))
+    has_gaps = true;
+
+  /* The check that a casesi pattern emits only gets the share of the default
+     label's probability that doesn't go through a gap in the table.  */
+  if (has_gaps && default_label)
+    new_default_prob = conditional_probability (default_prob / 2, base);
+
   if (! try_casesi (index_type, index_expr, minval, range,
 		    table_label, default_label, fallback_label,
                     new_default_prob))

@@ -1540,6 +1540,19 @@ group_cluster::dump (FILE *f, bool details)
   fprintf (f, " ");
 }
 
+/* Return true if some value in the range of the cluster has no case, so that
+   the table has slots for the default.  */
+
+bool
+jump_table_cluster::has_holes_p ()
+{
+  unsigned HOST_WIDE_INT covered = 0;
+  for (unsigned i = 0; i < m_cases.length (); i++)
+    covered += m_cases[i]->get_range (m_cases[i]->get_low (),
+				      m_cases[i]->get_high ());
+  return covered != get_range (get_low (), get_high ());
+}
+
 /* Emit GIMPLE code to handle the cluster.  */
 
 void
@@ -1625,7 +1638,28 @@ jump_table_cluster::emit (tree index_expr, tree,
   gimple_set_location (s, loc);
   gsi_insert_after (&gsi, s, GSI_NEW_STMT);
 
-  /* Set up even probabilities for all cases.  */
+  /* The share of the default probability that reaches this cluster.
+     emit_case_nodes stores it in m_default_prob.  When this cluster
+     handles the whole switch, everything that isn't a case goes to the
+     default.  */
+  profile_probability default_prob = m_default_prob;
+  if (!default_prob.initialized_p ())
+    default_prob = m_prob.invert ();
+
+  /* Keep the probabilities of the cases and the default when they're
+     known, normalized to their total.  Table slot counts say nothing
+     about how often each case runs, and they make the default the likely
+     destination of any sparse table even when the profile says it's
+     unlikely.  */
+  profile_probability total = default_prob;
+  bool use_profile = default_prob.initialized_p ();
+  for (unsigned i = 0; i < m_cases.length (); i++)
+    {
+      use_profile &= m_cases[i]->m_prob.initialized_p ();
+      total += m_cases[i]->m_prob;
+    }
+  use_profile &= total.nonzero_p ();
+
   for (unsigned i = 0; i < m_cases.length (); i++)
     {
       simple_cluster *sc = static_cast<simple_cluster *> (m_cases[i]);
@@ -1637,24 +1671,41 @@ jump_table_cluster::emit (tree index_expr, tree,
       /* case_edge->aux is number of values in a jump-table that are covered
 	 by the case_edge.  */
       case_edge->aux = (void *) ((intptr_t) (case_edge->aux) + case_range);
+      case_edge->probability = profile_probability::never ();
     }
 
   edge default_edge = gimple_switch_default_edge (cfun, s);
   default_edge->probability = profile_probability::never ();
 
-  for (unsigned i = 0; i < m_cases.length (); i++)
+  if (use_profile)
     {
-      simple_cluster *sc = static_cast<simple_cluster *> (m_cases[i]);
-      edge case_edge = find_edge (case_bb, sc->m_case_bb);
-      case_edge->probability
-	= profile_probability::always ().apply_scale ((intptr_t)case_edge->aux,
-						      range);
+      /* Several cases can share an edge, so accumulate.  */
+      for (unsigned i = 0; i < m_cases.length (); i++)
+	{
+	  simple_cluster *sc = static_cast<simple_cluster *> (m_cases[i]);
+	  edge case_edge = find_edge (case_bb, sc->m_case_bb);
+	  case_edge->probability += sc->m_prob / total;
+	}
+      default_edge->probability += default_prob / total;
     }
+  else
+    {
+      /* Without a profile, fall back to even probabilities for all table
+	 slots.  */
+      for (unsigned i = 0; i < m_cases.length (); i++)
+	{
+	  simple_cluster *sc = static_cast<simple_cluster *> (m_cases[i]);
+	  edge case_edge = find_edge (case_bb, sc->m_case_bb);
+	  case_edge->probability
+	    = profile_probability::always ().apply_scale
+		((intptr_t) case_edge->aux, range);
+	}
 
-  /* Number of non-default values is probability of default edge.  */
-  default_edge->probability
-    += profile_probability::always ().apply_scale (nondefault_range,
-						   range).invert ();
+      /* Number of non-default values is probability of default edge.  */
+      default_edge->probability
+	+= profile_probability::always ().apply_scale (nondefault_range,
+						       range).invert ();
+    }
 
   switch_decision_tree::reset_out_edges_aux (s);
 }
@@ -2853,8 +2904,14 @@ switch_decision_tree::emit_case_nodes (basic_block bb, tree index,
 	 is the one to branch to.  */
       if (node->has_child () || node->m_c->get_type () != SIMPLE_CASE)
 	{
-	  bool is_bt = node->m_c->get_type () == BIT_TEST;
-	  int parts = is_bt ? 3 : 2;
+	  /* The default takes the values above, below, and, for a bit test or
+	     a jump table with holes, inside the range of this node.  */
+	  cluster_type type = node->m_c->get_type ();
+	  bool holes = (type == BIT_TEST
+			|| (type == JUMP_TABLE
+			    && (static_cast<jump_table_cluster *> (node->m_c)
+				->has_holes_p ())));
+	  int parts = holes ? 3 : 2;
 
 	  /* Branch to a label where we will handle it later.  */
 	  basic_block test_bb = split_edge (single_succ_edge (bb));
@@ -2873,11 +2930,15 @@ switch_decision_tree::emit_case_nodes (basic_block bb, tree index,
 
 	  default_prob /= parts;
 	  node->m_c->m_subtree_prob -= right_prob;
-	  if (is_bt)
-	    node->m_c->m_default_prob = default_prob;
+	  /* This share of the default probability enters the cluster along with
+	     its cases.  */
+	  profile_probability holes_prob
+	    = holes ? default_prob : profile_probability::never ();
+	  node->m_c->m_default_prob = holes_prob;
 
 	   /* Value belongs to this node or to the left-hand subtree.  */
-	   p = node->m_c->m_prob / (node->m_c->m_subtree_prob + default_prob);
+	   p = ((node->m_c->m_prob + holes_prob)
+		/ (node->m_c->m_subtree_prob + holes_prob + default_prob));
 	   bb = emit_cmp_and_jump_insns (bb, index, node->m_c->get_low (),
 					 GE_EXPR, node->m_c->m_case_bb, p, loc);
 

@@ -279,6 +279,10 @@ public:
      are of type simple_cluster.  New clusters are returned.  */
   static vec<cluster *> find_jump_tables (vec<cluster *> &clusters);
 
+  /* Return true if some value in the range of the cluster has no case, so
+     that the table has slots for the default.  */
+  bool has_holes_p ();
+
   /* Return true when cluster starting at START and ending at END (inclusive)
      can build a jump-table.  COMPARISON_COUNT is number of comparison
      operations needed if the clusters are expanded as decision tree.
