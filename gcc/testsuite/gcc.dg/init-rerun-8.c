@@ -1,21 +1,44 @@
 /* { dg-do compile } */
 /* { dg-options "-O2 -ftrivial-auto-var-init=zero -fdump-tree-gimple" } */
 
-/* The jump into a loop's condition skips the compound literal in its
-   increment, but nothing can store to the literal before it's reached, so the
-   first run of its initializer still gets the automatic initialization.  */
+/* These initializers run again, but their first run cannot read the variable.
+   An initializer that doesn't take the address of its variable can only find
+   it through a pointer once the declaration has been reached before, and that
+   always holds for a compound literal.  The variable then has no use for the
+   automatic initialization ahead of its initializer, even where the
+   initializer gets built in a temporary for the sake of a later run.  */
 
-struct S { int x; int pad; long a[6]; };
+struct S { int k; char buf[1020]; };
 
-extern void use (struct S *);
-extern long g (long);
+extern int g (int);
+extern int use (const struct S *);
+
+int
+by_call (int n)
+{
+retry:;
+  struct S s = { .k = g (n) };
+  if (use (&s))
+    goto retry;
+  return s.k;
+}
+
+int
+scalar (int n)
+{
+retry:;
+  int x = g (n);
+  if (g (x))
+    goto retry;
+  return x;
+}
 
 void
-inc (int n)
+literal (int n)
 {
-  struct S *p = 0;
-  for (int i = 0; i < n; i++, p = &(struct S) { .x = i, .a[3] = g (i) })
+  const struct S *p = 0;
+  for (int i = 0; i < n; i++, p = &(struct S) { .k = g (p ? p->k : i) })
     use (p);
 }
 
-/* { dg-final { scan-tree-dump-times {\.DEFERRED_INIT} 1 "gimple" } } */
+/* { dg-final { scan-tree-dump-not {\.DEFERRED_INIT} "gimple" } } */

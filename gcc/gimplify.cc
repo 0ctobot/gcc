@@ -142,8 +142,8 @@ static hash_map<tree, unsigned> *reinit_bounds;
    reinit_places.  */
 static bool reinit_all_labels;
 
-/* The flag of each variable whose re-run initializer gets built in a temporary
-   while automatic variable initialization is in effect, or NULL along with
+/* The flag of each variable whose initializer reads it and can run again while
+   automatic variable initialization is in effect, or NULL along with
    reinit_places.  See reinit_auto_init.  */
 static hash_map<tree, tree> *reinit_auto_init_vars;
 
@@ -171,6 +171,7 @@ static unsigned reinit_computed_gotos;
 
 static void gimple_add_init_for_auto_var (tree, enum auto_init_type,
 					  gimple_seq *);
+static bool jump_into_block_p (tree);
 
 /* Hash set of compound literal decls whose DECL_EXPR was already gimplified
    in the current function.  */
@@ -517,22 +518,22 @@ pop_gimplify_context (gimple *body)
 }
 
 /* Give DECL the automatic initialization that it would get at a declaration
-   without an initializer, ahead of an initializer of DECL that gets built in a
-   temporary.  The first run of that initializer reads DECL before anything has
-   been stored to it, while a re-run has to see the value of the previous run.
-   The block of DECL can be entered at a case label or at a label that a goto
-   from outside of the block jumps to, so no place in the block gets reached on
-   the first run alone.  A flag tells the runs apart instead: it's clear at the
-   start of the function and at the start of the block, the cleanup of the block
-   clears it on the way out, and the first run sets it.  A computed goto out of
-   the block and a goto out of a nested function skip the cleanup, which is why
-   clear_reinit_flags_r clears the flag again wherever they can land outside of
-   the block.  The first run isn't always the first store, though: when a goto
-   or a case label skips the declaration, code below it can store to DECL before
-   a jump back reaches the declaration, and a nested function that refers to
-   DECL can store to it before the declaration too.  The automatic
-   initialization would wipe that store, so such a DECL doesn't get any.  See
-   value_before_decl_p.  */
+   without an initializer, ahead of an initializer that reads DECL and can run
+   again.  The first run reads DECL before anything has been stored to it, while
+   a re-run has to see the value of the previous run.  The block of DECL can be
+   entered at a case label or at a label that a goto from outside of the block
+   jumps to, so no place in the block gets reached on the first run alone.  A
+   flag tells the runs apart instead: it's clear at the start of the function
+   and at the start of the block, the cleanup of the block clears it on the way
+   out if a jump can enter the block again, and the first run sets it.  A
+   computed goto out of the block and a goto out of a nested function skip the
+   cleanup, which is why clear_reinit_flags_r clears the flag again wherever
+   they can land outside of the block.  The first run isn't always the first
+   store, though: when a goto or a case label skips the declaration, code below
+   it can store to DECL before a jump back reaches the declaration, and a nested
+   function that refers to DECL can store to it before the declaration too.  The
+   automatic initialization would wipe that store, so such a DECL doesn't get
+   any.  See value_before_decl_p.  */
 
 static void
 reinit_auto_init (tree decl, gimple_seq *seq_p)
@@ -2103,10 +2104,16 @@ gimplify_bind_expr (tree *expr_p, gimple_seq *pre_p)
 	  if (reinit_auto_init_vars)
 	    if (tree *flag = reinit_auto_init_vars->get (t))
 	      {
-		gimple *clear = gimple_build_assign (*flag, boolean_false_node);
-		gimple_set_location (clear, end_locus);
-		gimplify_seq_add_stmt (&cleanup, clear);
-		if (reinit_block_flags
+		bool clear_p = jump_into_block_p (t);
+		if (clear_p)
+		  {
+		    gimple *clear
+		      = gimple_build_assign (*flag, boolean_false_node);
+		    gimple_set_location (clear, end_locus);
+		    gimplify_seq_add_stmt (&cleanup, clear);
+		  }
+		if (clear_p
+		    && reinit_block_flags
 		    && !gimplify_ctxp->prev_context
 		    && (!gimplify_omp_ctxp
 			|| (gimplify_omp_ctxp->region_type
@@ -2578,6 +2585,8 @@ find_reinit_read_r (tree *tp, int *, void *data)
     case INDIRECT_REF:
     case MEM_REF:
     case VA_ARG_EXPR:
+    case OMP_ATOMIC_READ:
+    case OMP_ATOMIC_CAPTURE_OLD:
       if (TREE_ADDRESSABLE (w->decl))
 	return t;
       break;
@@ -2694,8 +2703,9 @@ reinit_zero_padding_p (tree decl, tree tmp, gimple_seq seq)
 
 struct bypass_info
 {
-  /* Where the declarations of the named variables with an initializer are.  */
-  hash_map<tree, unsigned> decls;
+  /* Where the declarations of the named variables with an initializer are and
+     where the blocks around them start.  */
+  hash_map<tree, std::pair<unsigned, unsigned>> decls;
   /* The label and the place of each jump.  */
   auto_vec<std::pair<tree, unsigned>> jumps;
   /* Whether there's a call to a function that returns twice.  */
@@ -2706,45 +2716,31 @@ struct bypass_info
    with reinit_bounds.  */
 static bypass_info *reinit_bypass;
 
-/* Return true if DECL, a variable with an initializer whose declaration is
-   being gimplified, can already hold a value when control reaches the
-   declaration.  A goto, an asm goto or a case label can skip the declaration
-   and land inside of the block of DECL, where code can store to DECL before a
-   jump back runs the initializer.  We cannot know at the declaration whether
-   DECL holds such a value, and the automatic initialization ahead of the
-   initializer would wipe it, so DECL doesn't get any.  We don't look for the
-   jump back, though: DECL gets no automatic initialization whenever a jump
-   can skip its declaration, just like a jump past an explicit initializer
-   leaves DECL alone on that path.  A jump that stays below the declaration
-   inside of the block, like one out of a statement expression in the
-   initializer, doesn't count.  A nested function that refers to DECL can
-   store to it whenever it's called, even before the declaration.  Such a
-   DECL, which has DECL_NONLOCAL set, doesn't get any automatic initialization
-   either.  A function that returns twice, like setjmp, can return again after
-   code below the declaration has stored to DECL, so no variable counts as
-   empty at its declaration in a function that calls one.  */
+/* Return true if a jump recorded in reinit_bypass lands between BEGIN and END,
+   coming from a place outside of that range.  */
 
 static bool
-value_before_decl_p (tree decl)
+jump_into_range_p (unsigned begin, unsigned end)
 {
-  if (DECL_NONLOCAL (decl))
-    return true;
-  if (!reinit_bypass)
-    return false;
-  if (reinit_bypass->returns_twice)
-    return true;
-  unsigned *place = reinit_bypass->decls.get (decl);
-  unsigned *end = reinit_bounds->get (decl);
-  if (!place || !end)
-    return false;
   for (auto &j : reinit_bypass->jumps)
     {
       unsigned *to = reinit_bounds->get (j.first);
-      if (to && *to > *place && *to <= *end
-	  && (j.second < *place || j.second > *end))
+      if (to && *to > begin && *to <= end
+	  && (j.second < begin || j.second > end))
 	return true;
     }
   return false;
+}
+
+/* Return true if a jump can enter the block of DECL, a variable with an
+   initializer, other than at the start of the block.  */
+
+static bool
+jump_into_block_p (tree decl)
+{
+  auto *places = reinit_bypass ? reinit_bypass->decls.get (decl) : NULL;
+  unsigned *end = places ? reinit_bounds->get (decl) : NULL;
+  return !end || jump_into_range_p (places->second, *end);
 }
 
 /* Return true if control can come back to a place above the declaration of DECL
@@ -2760,6 +2756,221 @@ reinit_possible_p (tree decl)
     return false;
   unsigned *place = reinit_places ? reinit_places->get (decl) : NULL;
   return !place || last_jump > *place;
+}
+
+/* Return true if DECL, a variable with an initializer whose declaration is
+   being gimplified, can already hold a value when control reaches the
+   declaration.  A goto, an asm goto or a case label can skip the declaration
+   and land inside of the block of DECL, where code can store to DECL before a
+   jump back runs the initializer.  We cannot know at the declaration whether
+   DECL holds such a value, and the automatic initialization ahead of the
+   initializer would wipe it, so DECL doesn't get any.  A jump that stays below
+   the declaration inside of the block, like one out of a statement expression
+   in the initializer, doesn't count.  A nested function that refers to DECL can
+   store to it whenever it's called, even before the declaration.  Such a
+   DECL, which has DECL_NONLOCAL set, doesn't get any automatic initialization
+   either.  A function that returns twice, like setjmp, can return again after
+   code below the declaration has stored to DECL, so no variable counts as
+   empty at its declaration in a function that calls one.  */
+
+static bool
+value_before_decl_p (tree decl)
+{
+  if (DECL_NONLOCAL (decl))
+    return true;
+  if (!reinit_bypass)
+    return false;
+  if (reinit_bypass->returns_twice)
+    return true;
+  if (!reinit_possible_p (decl))
+    return false;
+  auto *places = reinit_bypass->decls.get (decl);
+  unsigned *end = reinit_bounds->get (decl);
+  return places && end && jump_into_range_p (places->first, *end);
+}
+
+/* Walk state for find_self_read_r.  */
+
+struct self_read_walk
+{
+  tree decl;
+  hash_set<tree> visited;
+  /* Whether the initializer takes the address of the variable.  */
+  bool addr_taken;
+  /* Whether the initializer has something that can read memory through a
+     pointer.  */
+  bool ptr_read;
+};
+
+static tree find_self_read_r (tree *, int *, void *);
+
+/* Return true if an operand of the handled components of REF other than the
+   object that each one applies to, such as an array index, can read the
+   variable of W.  */
+
+static bool
+component_operands_read_p (tree ref, self_read_walk *w)
+{
+  for (; handled_component_p (ref); ref = TREE_OPERAND (ref, 0))
+    for (int i = 1; i < TREE_OPERAND_LENGTH (ref); i++)
+      if (TREE_OPERAND (ref, i)
+	  && walk_tree (&TREE_OPERAND (ref, i), find_self_read_r, w,
+			&w->visited))
+	return true;
+  return false;
+}
+
+/* Callback for walk_tree from init_reads_decl_p.  DATA is the walk state.  */
+
+static tree
+find_self_read_r (tree *tp, int *walk_subtrees, void *data)
+{
+  auto w = static_cast<self_read_walk *> (data);
+  tree t = *tp;
+
+  if (t == w->decl)
+    return t;
+
+  switch (TREE_CODE (t))
+    {
+    case ADDR_EXPR:
+      {
+	/* Taking the address of the variable doesn't read it, but the
+	   indices of an element whose address gets taken can.  */
+	tree base = TREE_OPERAND (t, 0);
+	while (handled_component_p (base))
+	  base = TREE_OPERAND (base, 0);
+	if (base != w->decl)
+	  break;
+	w->addr_taken = true;
+	*walk_subtrees = 0;
+	if (component_operands_read_p (TREE_OPERAND (t, 0), w))
+	  return t;
+	break;
+      }
+
+    case MODIFY_EXPR:
+      {
+	/* A store to the variable or a part of it doesn't read it, but the
+	   indices of the part and the stored value can.  A compound assignment
+	   reads the variable in its right-hand side.  */
+	tree base = TREE_OPERAND (t, 0);
+	while (handled_component_p (base))
+	  base = TREE_OPERAND (base, 0);
+	if (base != w->decl)
+	  break;
+	*walk_subtrees = 0;
+	if (component_operands_read_p (TREE_OPERAND (t, 0), w))
+	  return t;
+	return walk_tree (&TREE_OPERAND (t, 1), find_self_read_r, data,
+			  &w->visited);
+      }
+
+    case ASM_EXPR:
+      /* A write-only output doesn't read the variable, but the asm can still
+	 read it through an input or use it to compute an output address.  */
+      w->ptr_read = true;
+      *walk_subtrees = 0;
+      for (tree op = ASM_OUTPUTS (t); op; op = TREE_CHAIN (op))
+	{
+	  tree constraint = TREE_VALUE (TREE_PURPOSE (op));
+	  if (TREE_VALUE (op) == w->decl
+	      && strchr (TREE_STRING_POINTER (constraint), '='))
+	    continue;
+	  if (walk_tree (&TREE_VALUE (op), find_self_read_r, data, &w->visited))
+	    return t;
+	}
+      return walk_tree (&ASM_INPUTS (t), find_self_read_r, data, &w->visited);
+
+    case INDIRECT_REF:
+    case MEM_REF:
+    case VA_ARG_EXPR:
+    case OMP_ATOMIC_READ:
+    case OMP_ATOMIC_CAPTURE_OLD:
+      w->ptr_read = true;
+      break;
+
+    case CALL_EXPR:
+      if (!(call_expr_flags (t) & ECF_CONST))
+	w->ptr_read = true;
+      break;
+
+    case DECL_EXPR:
+      /* See find_reinit_read_r.  */
+      if (VAR_P (DECL_EXPR_DECL (t)))
+	return walk_tree (&DECL_INITIAL (DECL_EXPR_DECL (t)),
+			  find_self_read_r, data, &w->visited);
+      break;
+
+    default:
+      break;
+    }
+
+  return NULL_TREE;
+}
+
+/* Return true if INIT, the initializer of DECL, can read DECL before anything
+   has been stored to it.  That's either a read by name, as in "int x = x;",
+   which used to be a common way to silence a -Wmaybe-uninitialized warning, or
+   a read through the address of DECL taken in INIT itself.  Code outside of
+   INIT can only have that address by then when a goto or a case label skipped
+   the declaration and code below it took the address, or when a GNU C nested
+   function refers to DECL.  DECL can hold a value at its declaration in both
+   cases, and value_before_decl_p keeps the automatic initialization from wiping
+   it, so such an address isn't counted here.  */
+
+static bool
+init_reads_decl_p (tree decl, tree init)
+{
+  /* If the initializer starts by assigning the whole variable, later operands
+     of the comma expression can only read the new value.  Still check the
+     assigned value itself, and don't look through it if it can jump out before
+     the store or if a jump into the initializer could skip the store.  */
+  tree first = init;
+  while (TREE_CODE (first) == COMPOUND_EXPR)
+    first = TREE_OPERAND (first, 0);
+  if (first != init
+      && TREE_CODE (first) == MODIFY_EXPR
+      && TREE_OPERAND (first, 0) == decl
+      && !TREE_SIDE_EFFECTS (TREE_OPERAND (first, 1))
+      && !stmt_has_label_p (init))
+    init = TREE_OPERAND (first, 1);
+
+  self_read_walk w;
+  w.decl = decl;
+  w.addr_taken = false;
+  w.ptr_read = false;
+  if (walk_tree (&init, find_self_read_r, &w, &w.visited))
+    return true;
+  return w.addr_taken && w.ptr_read;
+}
+
+/* Add the automatic initialization of DECL ahead of an initializer that reads
+   DECL to *SEQ_P, limited to the first run of the initializer by the flag of
+   reinit_auto_init when FIRST_RUN_ONLY.
+
+   Unless -Winit-self is enabled, the front end turns off -Wuninitialized for
+   a self-initialized DECL such as "int x = x;".  The uninit pass checks that
+   on DECL, but once DECL is gone and its value only lives in the result of
+   .DEFERRED_INIT, it checks the call instead.  A DECL that isn't a register
+   when it's gimplified gets that result in a temporary first, which is all
+   that's left of DECL after its address is folded away, so carry the
+   suppression over to the call.  */
+
+static void
+add_self_read_auto_init (tree decl, bool first_run_only, gimple_seq *seq_p)
+{
+  gimple_seq seq = NULL;
+  if (first_run_only)
+    reinit_auto_init (decl, &seq);
+  else
+    gimple_add_init_for_auto_var (decl, flag_auto_var_init, &seq);
+  if (warning_suppressed_p (decl, OPT_Wuninitialized))
+    for (gimple_stmt_iterator gsi = gsi_start (seq); !gsi_end_p (gsi);
+	 gsi_next (&gsi))
+      if (gimple_call_internal_p (gsi_stmt (gsi), IFN_DEFERRED_INIT))
+	suppress_warning (gsi_stmt (gsi), OPT_Wuninitialized);
+  gimplify_seq_add_seq (seq_p, seq);
 }
 
 /* Gimplify a DECL_EXPR node *STMT_P by making any necessary allocation
@@ -2865,12 +3076,30 @@ gimplify_decl_expr (tree *stmt_p, gimple_seq *seq_p)
 		 function reads through its static chain.  */
 	      tree old_reinit_decl = gimplify_ctxp->reinit_decl;
 	      bool clear_padding = false;
+	      /* An initializer that reads DECL itself sees whatever the stack
+		 held, so DECL needs the automatic initialization that it would
+		 get without an initializer before the initializer runs, unless
+		 DECL can hold a value by then.  */
+	      bool auto_init_first = var_needs_auto_init_p (decl)
+				     && !decl_had_value_expr_p
+				     && init_reads_decl_p (decl, init)
+				     && !value_before_decl_p (decl);
 	      gimplify_ctxp->reinit_decl = NULL_TREE;
 	      if (reinit_possible_p (decl)
 		  && (lang_GNU_C () || lang_GNU_OBJC ()))
 		{
 		  if (TREE_ADDRESSABLE (decl) || DECL_NONLOCAL (decl))
 		    gimplify_ctxp->reinit_decl = decl;
+		  /* A run of the initializer after a jump back has to see the
+		     value of the previous run, so only the first run gets the
+		     automatic initialization.  Without a flag to tell the runs
+		     apart, leave DECL alone.  */
+		  if (auto_init_first)
+		    {
+		      if (reinit_auto_init_vars)
+			add_self_read_auto_init (decl, true, seq_p);
+		      auto_init_first = false;
+		    }
 		  /* A compound literal always claims side effects, so ask its
 		     initializer.  */
 		  tree val = init;
@@ -2878,11 +3107,6 @@ gimplify_decl_expr (tree *stmt_p, gimple_seq *seq_p)
 		    val = DECL_INITIAL (COMPOUND_LITERAL_EXPR_DECL (val));
 		  if (reinit_needs_tmp_p (decl, val))
 		    {
-		      if (reinit_auto_init_vars
-			  && var_needs_auto_init_p (decl)
-			  && !decl_had_value_expr_p
-			  && !value_before_decl_p (decl))
-			reinit_auto_init (decl, seq_p);
 		      gimple_seq tmp_seq = NULL;
 		      init = get_initialized_tmp_var (init, &tmp_seq);
 		      clear_padding
@@ -2890,6 +3114,8 @@ gimplify_decl_expr (tree *stmt_p, gimple_seq *seq_p)
 		      gimplify_seq_add_seq (seq_p, tmp_seq);
 		    }
 		}
+	      if (auto_init_first)
+		add_self_read_auto_init (decl, false, seq_p);
 	      init = build2 (INIT_EXPR, void_type_node, decl, init);
 	      gimplify_and_add (init, seq_p);
 	      ggc_free (init);
@@ -23042,6 +23268,8 @@ struct back_jump_walk
   unsigned place;
   /* The place of the statement being walked in the innermost BIND_EXPR.  */
   unsigned stmt_place;
+  /* The place where the innermost BIND_EXPR starts.  */
+  unsigned block_place;
   /* The place of the innermost switch, which its case labels get jumped to
      from.  */
   unsigned switch_place;
@@ -23120,7 +23348,12 @@ find_back_jump_labels_r (tree *tp, int *walk_subtrees, void *data)
       *walk_subtrees = 0;
       {
 	unsigned old_stmt_place = w->stmt_place;
-	if (TREE_CODE (BIND_EXPR_BODY (t)) == STATEMENT_LIST)
+	unsigned old_block_place = w->block_place;
+	w->block_place = ++w->place;
+	/* The Go and Rust front ends leave the body of an empty block NULL,
+	   which walk_tree () handles below.  */
+	if (BIND_EXPR_BODY (t)
+	    && TREE_CODE (BIND_EXPR_BODY (t)) == STATEMENT_LIST)
 	  for (tree_stmt_iterator i = tsi_start (BIND_EXPR_BODY (t));
 	       !tsi_end_p (i); tsi_next (&i))
 	    {
@@ -23135,6 +23368,7 @@ find_back_jump_labels_r (tree *tp, int *walk_subtrees, void *data)
 		       &w->visited);
 	  }
 	w->stmt_place = old_stmt_place;
+	w->block_place = old_block_place;
 	for (tree decl = BIND_EXPR_VARS (t); decl; decl = DECL_CHAIN (decl))
 	  if (VAR_P (decl) && DECL_INITIAL (decl))
 	    w->bounds->put (decl, w->place);
@@ -23148,7 +23382,7 @@ find_back_jump_labels_r (tree *tp, int *walk_subtrees, void *data)
 	  if (DECL_INITIAL (decl))
 	    w->places->put (decl, w->stmt_place);
 	  if (DECL_INITIAL (decl) && DECL_NAME (decl))
-	    w->bypass->decls.put (decl, ++w->place);
+	    w->bypass->decls.put (decl, { ++w->place, w->block_place });
 	  walk_tree (&DECL_SIZE_UNIT (decl), find_back_jump_labels_r, data,
 		     &w->visited);
 	  walk_tree (&DECL_INITIAL (decl), find_back_jump_labels_r, data,
@@ -23191,11 +23425,12 @@ find_back_jump_labels_r (tree *tp, int *walk_subtrees, void *data)
    to any user label with its address taken, or a nested function, which can go
    back to any user label that it inherits from FNDECL.  Only taking the address
    doesn't make a label a target, as in the Linux kernel's _THIS_IP_.
-   Record in BYPASS where the named variables with an initializer are and where
-   each jump comes from, with a case label jumped to from its switch.  A
-   computed goto can reach any label with its address taken, and a nested
-   function can jump to any label that it inherits from FNDECL, so every user
-   label gets jumped to from outside of every block then.  */
+   Record in BYPASS where the named variables with an initializer are, where
+   their blocks start and where each jump comes from, with a case label jumped
+   to from its switch.  A computed goto can reach any label with its address
+   taken, and a nested function can jump to any label that it inherits from
+   FNDECL, so every user label gets jumped to from outside of every block
+   then.  */
 
 static bool
 find_back_jump_labels (tree fndecl, hash_map<tree, unsigned> *places,
@@ -23207,6 +23442,7 @@ find_back_jump_labels (tree fndecl, hash_map<tree, unsigned> *places,
   w.bypass = bypass;
   w.place = 0;
   w.stmt_place = 0;
+  w.block_place = 0;
   w.switch_place = 0;
   w.computed_goto = false;
   walk_tree (&DECL_SAVED_TREE (fndecl), find_back_jump_labels_r, &w,
@@ -23259,18 +23495,23 @@ gimplify_body (tree fndecl, bool do_parms)
 
   /* This must come before gimplification takes the body apart.  C++ ends the
      lifetime of a variable on a jump back past its declaration and needs copy
-     elision, so re-run initializations only exist in C and Objective-C.  */
+     elision, so re-run initializations only exist in C and Objective-C.
+     value_before_decl_p needs the walk in any language, though.  */
   hash_map<tree, unsigned> places, bounds;
   hash_map<tree, tree> auto_init_vars;
   auto_vec<reinit_flag> block_flags;
   bypass_info bypass;
-  if (lang_GNU_C () || lang_GNU_OBJC ())
+  if (lang_GNU_C () || lang_GNU_OBJC ()
+      || flag_auto_var_init != AUTO_INIT_UNINITIALIZED)
     {
       reinit_all_labels = find_back_jump_labels (fndecl, &places, &bounds,
 						 &bypass);
-      reinit_places = &places;
       reinit_bounds = &bounds;
       reinit_bypass = &bypass;
+    }
+  if (lang_GNU_C () || lang_GNU_OBJC ())
+    {
+      reinit_places = &places;
       reinit_auto_init_vars = &auto_init_vars;
       reinit_block_flags = &block_flags;
       reinit_computed_gotos = 0;
