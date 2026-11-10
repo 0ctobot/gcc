@@ -59,6 +59,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "cfgrtl.h"
 #include "stringpool.h"
 #include "attribs.h"
+#include "tree-ssa-threadupdate.h"
 
 /* Enum with reasons why a predictor is ignored.  */
 
@@ -3290,6 +3291,576 @@ tree_estimate_probability_bb (basic_block bb, bool local_only)
   tree_predict_by_opcode (bb);
 }
 
+/* Walk T back to the value it was computed from, and return that.  Go through
+   SSA copies, integral conversions, bitwise negations as in likely (!b) on a
+   bool b, and comparisons with a constant as in unlikely (!!err) or
+   likely (!ptr).  Also go through an XOR with a constant, since EVRP turns
+   i == 0 into i ^ 1 if i can only be 0 or 1.  Push each statement walked
+   through onto DEFS, outermost first.  */
+
+static tree
+strip_expect_conversions (tree t, vec<gassign *> *defs)
+{
+  for (int n = 0; n < 4 && TREE_CODE (t) == SSA_NAME; n++)
+    {
+      gassign *def = dyn_cast <gassign *> (SSA_NAME_DEF_STMT (t));
+      if (!def || !INTEGRAL_TYPE_P (TREE_TYPE (t)))
+	break;
+      tree_code code = gimple_assign_rhs_code (def);
+      tree type = TREE_TYPE (gimple_assign_rhs1 (def));
+      if (TREE_CODE_CLASS (code) == tcc_comparison || code == BIT_XOR_EXPR)
+	{
+	  if (TREE_CODE (gimple_assign_rhs2 (def)) != INTEGER_CST
+	      || !(INTEGRAL_TYPE_P (type) || POINTER_TYPE_P (type)))
+	    break;
+	}
+      else if (!(gimple_assign_ssa_name_copy_p (def)
+		 || CONVERT_EXPR_CODE_P (code)
+		 || code == BIT_NOT_EXPR)
+	       || !INTEGRAL_TYPE_P (type))
+	break;
+      defs->safe_push (def);
+      t = gimple_assign_rhs1 (def);
+    }
+  return t;
+}
+
+/* Apply the statements in DEFS, as pushed by strip_expect_conversions (), to
+   the constant VAL, innermost first, and return the resulting constant or
+   NULL_TREE if one of them doesn't fold.  */
+
+static tree
+replay_expect_conversions (tree val, const vec<gassign *> &defs)
+{
+  for (unsigned j = defs.length (); val && j-- > 0;)
+    {
+      tree_code code = gimple_assign_rhs_code (defs[j]);
+      tree type = TREE_TYPE (gimple_assign_lhs (defs[j]));
+      if (gimple_assign_rhs_class (defs[j]) == GIMPLE_BINARY_RHS)
+	val = fold_binary (code, type, val, gimple_assign_rhs2 (defs[j]));
+      else if (!gimple_assign_ssa_name_copy_p (defs[j]))
+	val = fold_unary (code, type, val);
+    }
+  return val && TREE_CODE (val) == INTEGER_CST ? val : NULL_TREE;
+}
+
+/* Return the outcome of COND when the hint call it tests returns VAL, given
+   the statements COND_DEFS between the call and COND's operand, or NULL_TREE
+   if it doesn't fold to a constant.  */
+
+static tree
+expect_cond_outcome (gcond *cond, const vec<gassign *> &cond_defs, tree val)
+{
+  val = replay_expect_conversions (val, cond_defs);
+  if (!val)
+    return NULL_TREE;
+  tree res = fold_binary (gimple_cond_code (cond), boolean_type_node, val,
+			  gimple_cond_rhs (cond));
+  return res && TREE_CODE (res) == INTEGER_CST ? res : NULL_TREE;
+}
+
+/* Look for a condition on a __builtin_expect () hint whose first argument
+   comes from a PHI node, as in
+
+     <bb 5>:
+     # iftmp.0_10 = PHI <1(4), 0(3)>
+     _4 = (long int) iftmp.0_10;
+     _5 = __builtin_expect (_4, 0);
+     if (_5 != 0)
+
+   which is what unlikely (a || b) looks like when a || b is computed into a
+   variable first, as the Linux kernel's WARN_ON () and preempt_enable () do.
+   The hint describes the PHI node's value, so it also describes the branches
+   that pick each of the PHI node's constants.
+
+   A constant argument only contradicts the hint if it sends COND the other
+   way than the expected value does: with if (__builtin_expect (r, 1)), the
+   constants 2 and 3 take the expected branch just like 1.  If COND is such a
+   condition and at least one PHI argument is a constant that contradicts the
+   hint, return the PHI node, store the hint call in *CALLP and push the
+   indices of all such arguments onto UNEXPECTED, either of which may be
+   null.  PHI nodes in loop headers are ignored.  So are PHI nodes in a loop
+   that COND isn't in, since the hint then only describes the value from the
+   last iteration.  A search loop would otherwise be predicted to find what it
+   looks for right away.  */
+
+static gphi *
+expect_phi_for_cond (gcond *cond, gcall **callp, vec<unsigned> *unexpected)
+{
+  if (TREE_CODE (gimple_cond_rhs (cond)) != INTEGER_CST)
+    return NULL;
+
+  auto_vec<gassign *, 4> cond_defs;
+  tree t = strip_expect_conversions (gimple_cond_lhs (cond), &cond_defs);
+  if (TREE_CODE (t) != SSA_NAME)
+    return NULL;
+  gcall *call = dyn_cast <gcall *> (SSA_NAME_DEF_STMT (t));
+  if (!call
+      || !(gimple_call_builtin_p (call, BUILT_IN_EXPECT)
+	   || gimple_call_builtin_p (call, BUILT_IN_EXPECT_WITH_PROBABILITY)
+	   || gimple_call_internal_p (call, IFN_BUILTIN_EXPECT)))
+    return NULL;
+
+  /* If the expected value isn't more likely than all the others together, a
+     constant that contradicts the hint isn't unlikely.  */
+  if (gimple_call_builtin_p (call, BUILT_IN_EXPECT_WITH_PROBABILITY))
+    {
+      tree prob = gimple_call_arg (call, 2);
+      if (TREE_CODE (prob) != REAL_CST
+	  || !real_less (&dconsthalf, TREE_REAL_CST_PTR (prob)))
+	return NULL;
+    }
+  else if (param_builtin_expect_probability <= 50)
+    return NULL;
+
+  tree arg = gimple_call_arg (call, 0);
+  tree expected = gimple_call_arg (call, 1);
+  if (!INTEGRAL_TYPE_P (TREE_TYPE (arg))
+      || TREE_CODE (expected) != INTEGER_CST)
+    return NULL;
+
+  auto_vec<gassign *, 4> defs;
+  t = strip_expect_conversions (arg, &defs);
+  if (TREE_CODE (t) != SSA_NAME)
+    return NULL;
+  gphi *phi = dyn_cast <gphi *> (SSA_NAME_DEF_STMT (t));
+  if (!phi)
+    return NULL;
+  basic_block bb = gimple_bb (phi);
+  if (current_loops
+      && bb->loop_father
+      && (bb->loop_father->header == bb
+	  || !flow_bb_inside_loop_p (bb->loop_father, gimple_bb (cond))))
+    return NULL;
+
+  tree expected_outcome
+    = expect_cond_outcome (cond, cond_defs,
+			   fold_convert (TREE_TYPE (arg), expected));
+  if (!expected_outcome)
+    return NULL;
+
+  bool found = false;
+  for (unsigned i = 0; i < gimple_phi_num_args (phi); i++)
+    {
+      tree val = gimple_phi_arg_def (phi, i);
+      if (TREE_CODE (val) != INTEGER_CST
+	  || (gimple_phi_arg_edge (phi, i)->flags & EDGE_COMPLEX))
+	continue;
+
+      /* Compute what the constant becomes on its way to the hint, and then
+	 which way it sends COND.  */
+      val = replay_expect_conversions (val, defs);
+      if (!val)
+	continue;
+      tree outcome = expect_cond_outcome (cond, cond_defs, val);
+      if (!outcome
+	  || integer_zerop (outcome) == integer_zerop (expected_outcome))
+	continue;
+
+      found = true;
+      if (!unexpected)
+	break;
+      unexpected->safe_push (i);
+    }
+  if (!found)
+    return NULL;
+
+  if (callp)
+    *callp = call;
+  return phi;
+}
+
+/* Return true if every path along E reaches PHI's block and enters it through
+   one of the arguments in UNEXPECTED, a bitmap of argument indices.  The paths
+   can split and meet again on the way, as they do when an error path calls a
+   function only for some of the errors.  Only a few blocks are followed, and
+   each of them must be post-dominated by PHI's block, so a path that can get
+   around PHI's block makes this return false.  */
+
+static bool
+edge_to_unexpected_phi_arg_p (edge e, gphi *phi, bitmap unexpected)
+{
+  basic_block phi_bb = gimple_bb (phi);
+  auto_vec<edge, 8> worklist;
+  auto_bitmap seen;
+  int budget = 8;
+
+  worklist.safe_push (e);
+  while (!worklist.is_empty ())
+    {
+      e = worklist.pop ();
+      if (e->flags & EDGE_COMPLEX)
+	return false;
+      if (e->dest == phi_bb)
+	{
+	  if (!bitmap_bit_p (unexpected, e->dest_idx))
+	    return false;
+	  continue;
+	}
+      if (!bitmap_set_bit (seen, e->dest->index))
+	continue;
+      if (--budget < 0
+	  || !dominated_by_p (CDI_POST_DOMINATORS, e->dest, phi_bb))
+	return false;
+      edge succ;
+      edge_iterator ei;
+      FOR_EACH_EDGE (succ, ei, e->dest->succs)
+	worklist.safe_push (succ);
+    }
+  return true;
+}
+
+/* Every path along E carries a constant to PHI that contradicts a
+   __builtin_expect () hint.  The bitmap UNEXPECTED has the indices of all such
+   arguments, and EXPECTED_DOM is the nearest common dominator of the blocks
+   that the other arguments come from, or null if there are none.  Push the edge
+   that the hint describes onto EDGES, if there is one.  That's E, unless every
+   successor of E's source block carries such a constant, which is always the
+   case for a single successor.  Then look at the edges into that block instead.
+   If an expected value can also get to PHI around the edge's source block, push
+   the edge onto GUARDED instead.  Edges from other loops than PHI's are left to
+   the loop heuristics, and a block with more than two successors is left to the
+   other heuristics.  */
+
+static void
+find_unexpected_phi_edges (edge e, gphi *phi, bitmap unexpected,
+			   basic_block expected_dom, bitmap visited, int depth,
+			   vec<edge> *edges, vec<edge> *guarded)
+{
+  basic_block src = e->src;
+  basic_block phi_bb = gimple_bb (phi);
+  if (src == ENTRY_BLOCK_PTR_FOR_FN (cfun)
+      || src->loop_father != phi_bb->loop_father
+      || !bitmap_set_bit (visited, src->index))
+    return;
+
+  bool all_unexpected = true;
+  edge succ;
+  edge_iterator ei;
+  FOR_EACH_EDGE (succ, ei, src->succs)
+    if (succ != e && !edge_to_unexpected_phi_arg_p (succ, phi, unexpected))
+      {
+	all_unexpected = false;
+	break;
+      }
+
+  if (!all_unexpected)
+    {
+      /* The hint bounds how often E runs compared with PHI's block.  That
+	 only carries over to the branch in SRC if all of SRC's paths go
+	 through PHI's block, as with the tests of a and b in a || b.  When
+	 the other successor is a loop exit or an early return instead,
+	 predicting E as unlikely would make that exit the likely path, so
+	 leave such a branch to the other heuristics.  */
+      if (!dominated_by_p (CDI_POST_DOMINATORS, src, phi_bb))
+	return;
+
+      /* Only predict a two-way branch.  For a switch,
+	 combine_predictions_for_bb () gives the predicted edge its probability
+	 and splits the rest evenly among the other edges, so with more than
+	 ten edges a 10% hint would make the unexpected case the most likely
+	 one.  */
+      if (EDGE_COUNT (src->succs) != 2)
+	return;
+
+      /* In unlikely (a && b), a false A brings an expected value to PHI around
+	 the test of B.  The hint can be right just since A is rarely true then,
+	 even if B always is, so it doesn't give the probability of B.  */
+      if (expected_dom && !dominated_by_p (CDI_DOMINATORS, expected_dom, src))
+	guarded->safe_push (e);
+      else
+	edges->safe_push (e);
+      return;
+    }
+
+  if (depth < 4)
+    {
+      edge pred;
+      FOR_EACH_EDGE (pred, ei, src->preds)
+	if (!(pred->flags & EDGE_COMPLEX))
+	  find_unexpected_phi_edges (pred, phi, unexpected, expected_dom,
+				     visited, depth + 1, edges, guarded);
+    }
+}
+
+/* Find the edges that the hint tested by COND describes besides COND's own,
+   which are those that lead to an unexpected constant of a PHI node, and push
+   them onto EDGES, or onto GUARDED if the hint only limits how often the edge
+   runs compared with the PHI node's block.  Store the hint call in *CALLP
+   unless it's null.  Return the PHI node's block.  Dominators and
+   post-dominators must be available.  */
+
+static basic_block
+find_expect_phi_edges (gcond *cond, gcall **callp, vec<edge> *edges,
+		       vec<edge> *guarded)
+{
+  auto_vec<unsigned, 4> args;
+  gphi *phi = expect_phi_for_cond (cond, callp, &args);
+  if (!phi)
+    return NULL;
+
+  /* The hint only describes the paths that reach COND.  If some path from
+     the PHI node's block can leave without testing COND, as in
+
+       v = a || b;
+       if (mode)
+	 return f (v);
+       if (unlikely (v))
+
+     then a and b may well be true on that path.  */
+  if (!dominated_by_p (CDI_POST_DOMINATORS, gimple_bb (phi),
+		       gimple_bb (cond)))
+    return NULL;
+
+  auto_bitmap unexpected, visited;
+  for (unsigned i : args)
+    bitmap_set_bit (unexpected, i);
+
+  basic_block expected_dom = NULL;
+  for (unsigned i = 0; i < gimple_phi_num_args (phi); i++)
+    if (!bitmap_bit_p (unexpected, i))
+      {
+	basic_block src = gimple_phi_arg_edge (phi, i)->src;
+	expected_dom
+	  = (expected_dom
+	     ? nearest_common_dominator (CDI_DOMINATORS, expected_dom, src)
+	     : src);
+      }
+
+  for (unsigned i : args)
+    find_unexpected_phi_edges (gimple_phi_arg_edge (phi, i), phi, unexpected,
+			       expected_dom, visited, 0, edges, guarded);
+  return gimple_bb (phi);
+}
+
+/* Set the bit in BLOCKS of each block that ends in a condition whose hint also
+   describes the branches that pick a PHI node's constants.  Jump threading has
+   to leave such a condition alone until the profile is guessed.  */
+
+void
+expect_phi_cond_blocks (bitmap blocks)
+{
+  auto_vec<gcond *> conds;
+  basic_block bb;
+  FOR_EACH_BB_FN (bb, cfun)
+    if (gcond *cond = safe_dyn_cast <gcond *> (*gsi_last_bb (bb)))
+      if (expect_phi_for_cond (cond, NULL, NULL))
+	conds.safe_push (cond);
+  if (conds.is_empty ())
+    return;
+
+  calculate_dominance_info (CDI_DOMINATORS);
+  calculate_dominance_info (CDI_POST_DOMINATORS);
+  auto_vec<edge, 8> edges;
+  for (gcond *cond : conds)
+    {
+      find_expect_phi_edges (cond, NULL, &edges, &edges);
+      if (!edges.is_empty ())
+	bitmap_set_bit (blocks, gimple_bb (cond)->index);
+      edges.truncate (0);
+    }
+  free_dominance_info (CDI_POST_DOMINATORS);
+}
+
+/* Lower the guessed probability of edge E of a two-way branch to P, which comes
+   from a hint of PREDICTOR's kind.  Leave it alone if E is less likely already
+   or if its probability was measured.  */
+
+static void
+lower_edge_probability (edge e, profile_probability p,
+			enum br_predictor predictor)
+{
+  if (e->probability.reliable_p () || !(e->probability > p))
+    return;
+
+  basic_block src = e->src;
+  if (dump_file)
+    {
+      fprintf (dump_file, "  Lowered guessed probability of edge "
+	       "%i->%i to %s hint: ", src->index, e->dest->index,
+	       predictor_info[predictor].name);
+      p.dump (dump_file);
+      fprintf (dump_file, "\n");
+    }
+  e->probability = p;
+  EDGE_SUCC (src, EDGE_SUCC (src, 0) == e)->probability = p.invert ();
+}
+
+/* Return true if a __builtin_expect () hint predicts the branch in BB.  */
+
+static bool
+predicted_by_expect_p (basic_block bb)
+{
+  return (gimple_predicted_by_p (bb, PRED_BUILTIN_EXPECT)
+	  || gimple_predicted_by_p (bb, PRED_BUILTIN_EXPECT_WITH_PROBABILITY));
+}
+
+/* Predict edge E of a two-way branch, which a __builtin_expect () hint on a PHI
+   node describes, with PROBABILITY of PREDICTOR.  */
+
+static void
+predict_unexpected_phi_edge (edge e, enum br_predictor predictor,
+			     int probability, bool dry_run)
+{
+  if (!e->probability.initialized_p ())
+    {
+      /* A hint on the branch itself wins, and a second condition on the same
+	 hinted value mustn't predict the edge again.  */
+      if (!predicted_by_expect_p (e->src))
+	predict_edge (e, predictor, probability);
+      return;
+    }
+
+  /* The branch comes from an inlined function body, which already got its
+     probabilities guessed when the function itself was estimated.
+     combine_predictions_for_bb () leaves those alone, but the guess was made
+     without the caller's hint, as in
+
+       static inline bool f (struct s *p) { return p->a || p->b; }
+       ...
+       if (unlikely (f (p)))
+
+     so apply the hint here.  This doesn't cover a function that's too big for
+     early inlining, whose body only gets here after this pass.  Only ever make
+     the unexpected edge less likely, which keeps a hint inside the inlined body
+     that already did better.  */
+  if (!dry_run)
+    lower_edge_probability
+      (e, profile_probability::from_reg_br_prob_base (probability), predictor);
+}
+
+/* An edge that at most LIMIT of the paths to the block PHI_BB go through,
+   according to a hint of PREDICTOR's kind.  PHI_BB post-dominates the edge's
+   source block.  */
+
+struct limited_edge
+{
+  edge e;
+  basic_block phi_bb;
+  profile_probability limit;
+  enum br_predictor predictor;
+};
+
+/* Compare the positions of the source blocks of the limited edges X and Y in
+   ORDER, an array of ints indexed by block.  */
+
+static int
+limited_edge_cmp (const void *x, const void *y, void *order)
+{
+  const int *pos = (const int *) order;
+  return (pos[((const limited_edge *) x)->e->src->index]
+	  - pos[((const limited_edge *) y)->e->src->index]);
+}
+
+/* Return the probability of getting to BB from TOP, a block that dominates it.
+   All edges must have their probabilities.  Return an uninitialized one if
+   there's a loop on the way or if it takes more than *BUDGET steps.  */
+
+static profile_probability
+probability_of_reaching (basic_block bb, basic_block top, int *budget)
+{
+  if (bb == top)
+    return profile_probability::always ();
+  if (--*budget < 0 || bb->loop_father != top->loop_father)
+    return profile_probability::uninitialized ();
+
+  profile_probability p = profile_probability::never ();
+  edge e;
+  edge_iterator ei;
+  FOR_EACH_EDGE (e, ei, bb->preds)
+    {
+      p += probability_of_reaching (e->src, top, budget) * e->probability;
+      if (!p.initialized_p ())
+	break;
+    }
+  return p;
+}
+
+/* Lower the probabilities of the edges in LIMITED as far as the hints demand.
+   For unlikely (a && b), the hint gives a && b a probability of 10%, so B gets
+   20% if A is true half of the time.  B's own probability stays if A is true
+   in only 10% of the cases, since that explains the hint already.  */
+
+static void
+apply_edge_limits (vec<limited_edge> &limited)
+{
+  if (limited.is_empty ())
+    return;
+
+  /* The share of the paths that go through a branch depends on the limits for
+     the branches before it, so go through the function from its start.  It
+     also depends on the branches of parallel paths that can get around the PHI
+     node's block, whose limits might be applied too late.  That only makes the
+     estimate a bit less exact.  */
+  auto_vec<int> rpo, order;
+  rpo.safe_grow (n_basic_blocks_for_fn (cfun), true);
+  order.safe_grow_cleared (last_basic_block_for_fn (cfun), true);
+  int n = pre_and_rev_post_order_compute (NULL, rpo.address (), false);
+  for (int i = 0; i < n; i++)
+    order[rpo[i]] = i;
+  limited.sort (limited_edge_cmp, order.address ());
+
+  for (const limited_edge &l : limited)
+    {
+      basic_block top = get_immediate_dominator (CDI_DOMINATORS, l.phi_bb);
+      int budget = 16, phi_budget = 16;
+      profile_probability share
+	= probability_of_reaching (l.e->src, top, &budget);
+      /* Some paths from TOP can leave before they get to the PHI node's block.
+	 If it's not known how many, assume that none does.  The edge's new
+	 probability is just higher than necessary then.  */
+      profile_probability to_phi
+	= probability_of_reaching (l.phi_bb, top, &phi_budget);
+      if (to_phi.initialized_p ())
+	share = share / to_phi;
+      lower_edge_probability (l.e, l.limit / share, l.predictor);
+    }
+}
+
+/* tree_predict_by_opcode () only uses a hint on a PHI node to predict the
+   branch on the hinted value.  The branches that compute the value are left
+   to the opcode heuristics, which can easily make the unexpected path the
+   likely one.  A path that brings in a constant which sends COND the
+   unexpected way runs at most as often as COND goes that way, so predict
+   each branch that picks such a constant with the hint's probability.  This
+   is only an estimate, since the predictions compound: two tests that each
+   get 10%, as in unlikely (a || b), add up to 19% for the pair.  DRY_RUN is
+   as for tree_estimate_probability ().
+
+   If only some of the paths to the PHI node go through a branch, the hint gives
+   the probability of getting there and picking the constant.  How much of that
+   is due to the branch itself depends on the ones before it, so push its edge
+   onto LIMITED for apply_edge_limits ().  */
+
+static void
+predict_expect_phi_args (gcond *cond, bool dry_run, vec<limited_edge> *limited)
+{
+  gcall *call;
+  auto_vec<edge, 8> edges, guarded;
+  basic_block phi_bb = find_expect_phi_edges (cond, &call, &edges, &guarded);
+  if (edges.is_empty () && guarded.is_empty ())
+    return;
+
+  enum br_predictor predictor;
+  HOST_WIDE_INT probability;
+  tree val = expr_expected_value (gimple_call_lhs (call), &predictor,
+				  &probability);
+  if (!val
+      || (predictor != PRED_BUILTIN_EXPECT
+	  && predictor != PRED_BUILTIN_EXPECT_WITH_PROBABILITY))
+    return;
+
+  int prob = REG_BR_PROB_BASE - get_predictor_value (predictor, probability);
+  for (edge e : edges)
+    predict_unexpected_phi_edge (e, predictor, prob, dry_run);
+
+  for (edge e : guarded)
+    if (!predicted_by_expect_p (e->src))
+      limited->safe_push
+	({ e, phi_bb, profile_probability::from_reg_br_prob_base (prob),
+	   predictor });
+}
+
 /* Predict branch probabilities and estimate profile of the tree CFG.
    This function can be called from the loop optimizers to recompute
    the profile information.
@@ -3322,8 +3893,17 @@ tree_estimate_probability (bool dry_run)
   FOR_EACH_BB_FN (bb, cfun)
     tree_estimate_probability_bb (bb, false);
 
+  /* This must come after all branches got their own predictions.  */
+  auto_vec<limited_edge> limited;
+  FOR_EACH_BB_FN (bb, cfun)
+    if (gcond *cond = safe_dyn_cast <gcond *> (*gsi_last_bb (bb)))
+      predict_expect_phi_args (cond, dry_run, &limited);
+
   FOR_EACH_BB_FN (bb, cfun)
     combine_predictions_for_bb (bb, dry_run);
+
+  if (!dry_run)
+    apply_edge_limits (limited);
 
   if (flag_checking)
     bb_predictions->traverse<void *, assert_is_empty> (NULL);
@@ -4318,7 +4898,9 @@ pass_profile::execute (function *fun)
 	 fprintf (dump_file, "Loop %d got predicted to iterate %f times.\n",
 	   loop->num, iterations.to_double ());
    }
-  return 0;
+
+  /* The hints on PHI nodes have done their job.  */
+  return thread_expect_phi_conds (fun);
 }
 
 } // anon namespace

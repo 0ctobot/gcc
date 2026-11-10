@@ -157,4 +157,7 @@ enum bb_dom_status determine_bb_domination_status (class loop *, basic_block);
 // In tree-ssa-dom.cc.
 extern void free_dom_edge_info (edge);
 
+// In tree-ssa-threadbackward.cc.
+extern unsigned thread_expect_phi_conds (function *);
+
 #endif

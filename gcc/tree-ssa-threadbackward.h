@@ -49,6 +49,7 @@ public:
   back_threader (function *fun, unsigned flags, bool first);
   virtual ~back_threader ();
   unsigned thread_blocks ();
+  bool thread_blocks (bitmap);
   void search ();
   unsigned apply ();
 protected:

@@ -932,11 +932,22 @@ back_threader::make_solver (gimple_ranger &ranger)
 void
 back_threader::search ()
 {
+  // A __builtin_expect hint on a PHI node also describes the branches that
+  // pick the PHI node's constants.  Threading the hinted condition removes
+  // the PHI node and with it the only link between the hint and those
+  // branches, so leave it to thread_expect_phi_conds, which runs once the
+  // profile is guessed.
+  auto_bitmap hinted;
+  if (!(m_flags & BT_SPEED)
+      && flag_guess_branch_prob
+      && profile_status_for_fn (m_fun) == PROFILE_ABSENT)
+    expect_phi_cond_blocks (hinted);
+
   m_solver = make_solver (*m_ranger);
 
   basic_block bb;
   FOR_EACH_BB_FN (bb, m_fun)
-    if (EDGE_COUNT (bb->succs) > 1)
+    if (EDGE_COUNT (bb->succs) > 1 && !bitmap_bit_p (hinted, bb->index))
       maybe_thread_block (bb);
 
   // The solver lives as long as the search: the IL changes after it.
@@ -966,6 +977,49 @@ back_threader::thread_blocks ()
 {
   search ();
   return apply ();
+}
+
+// Only look for threads that end in one of the blocks in the bitmap BBS.
+// Return true if any got threaded.
+
+bool
+back_threader::thread_blocks (bitmap bbs)
+{
+  m_solver = make_solver (*m_ranger);
+
+  unsigned i;
+  bitmap_iterator bi;
+  EXECUTE_IF_SET_IN_BITMAP (bbs, 0, i, bi)
+    maybe_thread_block (BASIC_BLOCK_FOR_FN (m_fun, i));
+
+  // The solver lives as long as the search: the IL changes after it.
+  delete m_solver;
+  m_solver = NULL;
+
+  return m_registry.thread_through_all_blocks (true);
+}
+
+// Thread the conditions on a __builtin_expect hint of a PHI node that the early
+// threading pass left alone until the profile was guessed.  Do this right after
+// that, since function splitting can't inline the start of a function into its
+// callers if a short-circuit test there still goes through a PHI node.  Return
+// the TODO flags for the calling pass.
+
+unsigned
+thread_expect_phi_conds (function *fun)
+{
+  if (!flag_thread_jumps)
+    return 0;
+
+  auto_bitmap hinted;
+  expect_phi_cond_blocks (hinted);
+  if (bitmap_empty_p (hinted))
+    return 0;
+
+  back_threader threader (fun, BT_NONE, false);
+  if (!threader.thread_blocks (hinted))
+    return 0;
+  return TODO_cleanup_cfg | TODO_update_ssa;
 }
 
 namespace {
