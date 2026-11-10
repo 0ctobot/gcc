@@ -5047,6 +5047,11 @@ strlen_pass::handle_store (bool *zero_write)
      call.  STORETYPE is the type of the store (determined from either
      the RHS of the assignment statement or the LHS of a function call.  */
   tree lhs, rhs, storetype;
+  /* Whether the strinfos updated for the store are exempt from the
+     maybe_invalidate call for STMT.  A call doesn't get that exemption, since
+     the callee may itself write the string before its return value is stored
+     into it.  */
+  bool exempt = true;
   if (auto a_stmt = dyn_cast<gassign *> (stmt))
     {
       lhs = gimple_assign_lhs (a_stmt);
@@ -5058,6 +5063,7 @@ strlen_pass::handle_store (bool *zero_write)
       lhs = gimple_call_lhs (stmt);
       rhs = NULL_TREE;
       storetype = TREE_TYPE (lhs);
+      exempt = false;
     }
   else
     return true;
@@ -5288,12 +5294,12 @@ strlen_pass::handle_store (bool *zero_write)
 	  si->next = 0;
 	  si->stmt = NULL;
 	  si->writable = true;
-	  si->dont_invalidate = true;
+	  si->dont_invalidate = exempt;
 	  if (oldlen)
 	    {
 	      tree adj = fold_build2_loc (loc, MINUS_EXPR, size_type_node,
 					  si->nonzero_chars, oldlen);
-	      adjust_related_strinfos (loc, si, adj);
+	      adjust_related_strinfos (loc, si, adj, exempt);
 	    }
 	  else
 	    si->prev = 0;
@@ -5334,7 +5340,7 @@ strlen_pass::handle_store (bool *zero_write)
 	      && ssaname
 	      && !SSA_NAME_OCCURS_IN_ABNORMAL_PHI (ssaname))
 	    si->endptr = ssaname;
-	  si->dont_invalidate = true;
+	  si->dont_invalidate = exempt;
 	  si->writable = true;
 	}
     }
@@ -5353,7 +5359,7 @@ strlen_pass::handle_store (bool *zero_write)
 				build_int_cst (size_type_node, rhs_minlen),
 				full_string_p);
 	      set_strinfo (idx, si);
-	      si->dont_invalidate = true;
+	      si->dont_invalidate = exempt;
 	    }
 	}
     }
