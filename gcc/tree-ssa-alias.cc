@@ -1612,6 +1612,55 @@ nonoverlapping_array_refs_p (tree ref1, tree ref2)
   return 0;
 }
 
+/* Return true if REF indexes an array that has no upper bound or at most one
+   element with a non-constant index.  Such an array is often a header's
+   variable-length tail, or a zero-length marker, that isn't the last member: a
+   header embedded ahead of the storage for its elements, or a [0] marker
+   followed by more members.  Indexing it reaches past its declared end into
+   the members that follow, so the access can overlap a sibling member of any
+   structure that contains the array, and different FIELD_DECLs on the two
+   paths prove nothing.  */
+
+static bool
+indexes_short_array_p (tree ref)
+{
+  if ((TREE_CODE (ref) != ARRAY_REF
+       && TREE_CODE (ref) != ARRAY_RANGE_REF)
+      || TREE_CODE (TREE_OPERAND (ref, 1)) == INTEGER_CST)
+    return false;
+
+  tree low = array_ref_low_bound (ref);
+  tree high = array_ref_up_bound (ref);
+  return (!high
+	  || TREE_CODE (low) != INTEGER_CST
+	  || TREE_CODE (high) != INTEGER_CST
+	  || !tree_int_cst_lt (low, high));
+}
+
+/* Return true if indexes_short_array_p is true for a part of the access path
+   of REF, up to but not including STOP.  */
+
+bool
+ref_indexes_short_array_p (tree ref, tree stop)
+{
+  for (; handled_component_p (ref) && ref != stop;
+       ref = TREE_OPERAND (ref, 0))
+    if (indexes_short_array_p (ref))
+      return true;
+  return false;
+}
+
+/* Return true if indexes_short_array_p is true for one of REFS.  */
+
+static bool
+any_indexes_short_array_p (const vec<tree> &refs)
+{
+  for (tree ref : refs)
+    if (indexes_short_array_p (ref))
+      return true;
+  return false;
+}
+
 /* Try to disambiguate REF1 and REF2 under the assumption that MATCH1 and
    MATCH2 either point to the same address or are disjoint.
    MATCH1 and MATCH2 are assumed to be ref in the access path of REF1 and REF2
@@ -1652,6 +1701,19 @@ nonoverlapping_refs_since_match_p (tree match1, tree ref1,
       || match2 == ref2 || !handled_component_p (ref2))
     return -1;
 
+  /* The walk below concludes "no overlap" from two different FIELD_DECLs
+     of one RECORD_TYPE, or from different constant indices of one array,
+     which assumes that every variable index stays inside its array.  Don't
+     assume that for an array whose declared size can't hold the index: such an
+     index further down either path can lead out of the field or element.
+     Callers have already compared the offsets and max sizes, which stay right
+     for members ahead of such an array.
+
+     An index like this in the part that both paths have in common does no
+     harm as long as it applies to the same array on both, since the elements
+     of one array are either the same or disjoint wherever they are.  This
+     isn't known for two arrays at different addresses.  */
+  bool same_address_p = !match1 && !match2;
   auto_vec<tree, 16> component_refs1;
   auto_vec<tree, 16> component_refs2;
 
@@ -1781,10 +1843,24 @@ nonoverlapping_refs_since_match_p (tree match1, tree ref1,
 	  /* Try to disambiguate matched arrays.  */
 	  for (unsigned int i = 0; i < narray_refs1; i++)
 	    {
-	      int cmp = nonoverlapping_array_refs_p (component_refs1.pop (),
-						     component_refs2.pop ());
+	      ref1 = component_refs1.pop ();
+	      ref2 = component_refs2.pop ();
+	      int cmp = nonoverlapping_array_refs_p (ref1, ref2);
 	      ntbaa1--;
 	      ntbaa2--;
+	      if (((cmp == -1 || !same_address_p)
+		   && (indexes_short_array_p (ref1)
+		       || indexes_short_array_p (ref2)))
+		  || (cmp != 0
+		      && (any_indexes_short_array_p (component_refs1)
+			  || any_indexes_short_array_p (component_refs2))))
+		{
+		  ++alias_stats.nonoverlapping_refs_since_match_p_may_alias;
+		  return -1;
+		}
+	      if (!operand_equal_p (TREE_OPERAND (ref1, 1),
+				    TREE_OPERAND (ref2, 1), 0))
+		same_address_p = false;
 	      if (cmp == 1 && !partial_overlap)
 		{
 		  ++alias_stats
@@ -1831,7 +1907,7 @@ nonoverlapping_refs_since_match_p (tree match1, tree ref1,
 	  if (TREE_CODE (ref1) != COMPONENT_REF)
 	    {
 	      seen_unmatched_ref_p = true;
-	      if (ntbaa1 < 0 || ntbaa2 < 0)
+	      if (ntbaa1 < 0 || ntbaa2 < 0 || indexes_short_array_p (ref1))
 		{
 		  ++alias_stats.nonoverlapping_refs_since_match_p_may_alias;
 		  return -1;
@@ -1852,7 +1928,7 @@ nonoverlapping_refs_since_match_p (tree match1, tree ref1,
 	  ntbaa2--;
 	  if (TREE_CODE (ref2) != COMPONENT_REF)
 	    {
-	      if (ntbaa1 < 0 || ntbaa2 < 0)
+	      if (ntbaa1 < 0 || ntbaa2 < 0 || indexes_short_array_p (ref2))
 		{
 		  ++alias_stats.nonoverlapping_refs_since_match_p_may_alias;
 		  return -1;
@@ -1889,7 +1965,10 @@ nonoverlapping_refs_since_match_p (tree match1, tree ref1,
 	}
 
       int cmp = nonoverlapping_component_refs_p_1 (field1, field2);
-      if (cmp == -1)
+      if (cmp == -1
+	  || (cmp == 1
+	      && (any_indexes_short_array_p (component_refs1)
+		  || any_indexes_short_array_p (component_refs2))))
 	{
 	  ++alias_stats
 	    .nonoverlapping_refs_since_match_p_may_alias;
@@ -2177,6 +2256,54 @@ reachable_from_below_p (tree decl, poly_int64 offset, poly_int64 size)
 	  && may_hold_list_link_p (TREE_TYPE (decl), offset, size, limit));
 }
 
+/* Return true if TYPE is or ends in an array that has no upper bound or at
+   most one element.  */
+
+static bool
+ends_in_short_array_p (const_tree type)
+{
+  switch (TREE_CODE (type))
+    {
+    case ARRAY_TYPE:
+      {
+	tree size = TYPE_SIZE (type);
+	tree elt_size = TYPE_SIZE (TREE_TYPE (type));
+	return (!size
+		|| integer_zerop (size)
+		|| (elt_size && operand_equal_p (size, elt_size)));
+      }
+
+    case RECORD_TYPE:
+      {
+	tree last = NULL_TREE;
+	for (tree fld = TYPE_FIELDS (type); fld; fld = DECL_CHAIN (fld))
+	  if (TREE_CODE (fld) == FIELD_DECL)
+	    last = fld;
+	return last && ends_in_short_array_p (TREE_TYPE (last));
+      }
+
+    case UNION_TYPE:
+      for (tree fld = TYPE_FIELDS (type); fld; fld = DECL_CHAIN (fld))
+	if (TREE_CODE (fld) == FIELD_DECL
+	    && ends_in_short_array_p (TREE_TYPE (fld)))
+	  return true;
+      return false;
+
+    default:
+      return false;
+    }
+}
+
+/* Return true if DECL ends in a flexible, [0] or [1] array that can have more
+   elements in the final program than DECL_SIZE accounts for.  */
+
+static bool
+decl_may_have_more_elements_p (const_tree decl)
+{
+  return (decl_size_may_grow_p (decl)
+	  && ends_in_short_array_p (TREE_TYPE (decl)));
+}
+
 /* Return true if an indirect reference based on *PTR1 constrained
    to [OFFSET1, OFFSET1 + MAX_SIZE1) may alias a variable based on BASE2
    constrained to [OFFSET2, OFFSET2 + MAX_SIZE2).  *PTR1 and BASE2 have
@@ -2225,6 +2352,7 @@ indirect_ref_may_alias_decl_p (tree ref1 ATTRIBUTE_UNUSED, tree base1,
   if (known_size_p (size1)
       && poly_int_tree_p (DECL_SIZE (base2), &dsize2)
       && known_lt (dsize2, size1)
+      && !decl_may_have_more_elements_p (base2)
       && !reachable_from_below_p (base2, offset2, max_size2))
     return false;
 
@@ -2267,7 +2395,8 @@ indirect_ref_may_alias_decl_p (tree ref1 ATTRIBUTE_UNUSED, tree base1,
       TREE_CODE (TREE_TYPE (ptrtype1)) != UNION_TYPE
       && TREE_CODE (TREE_TYPE (ptrtype1)) != QUAL_UNION_TYPE
       && compare_sizes (DECL_SIZE (base2),
-		        TYPE_SIZE (TREE_TYPE (ptrtype1))) < 0)
+			TYPE_SIZE (TREE_TYPE (ptrtype1))) < 0
+      && !decl_may_have_more_elements_p (base2))
     return false;
 
   if (!ref2)
@@ -3633,9 +3762,12 @@ stmt_kills_ref_p (gimple *stmt, ao_ref *ref)
 	  /* Finally check if the lhs has the same address and size as the
 	     base candidate of the access.  Watch out if we have dropped
 	     an array-ref that might have flexible size, this means ref->ref
-	     may be outside of the TYPE_SIZE of its base.  */
+	     may be outside of the TYPE_SIZE of its base.  The same goes for
+	     an array-ref whose index can reach past a member array that
+	     isn't at struct end.  */
 	  if ((! innermost_dropped_array_ref
 	       || ! array_ref_flexible_size_p (innermost_dropped_array_ref))
+	      && ! ref_indexes_short_array_p (ref->ref, base)
 	      && (lhs == base
 		  || (((TYPE_SIZE (TREE_TYPE (lhs))
 			== TYPE_SIZE (TREE_TYPE (base)))

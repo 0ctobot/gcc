@@ -30,6 +30,7 @@ extern void debug_dfa_stats (void);
 extern tree ssa_default_def (struct function *, tree);
 extern void set_ssa_default_def (struct function *, tree, tree);
 extern tree get_or_create_ssa_default_def (struct function *, tree);
+extern bool decl_size_may_grow_p (const_tree);
 extern tree get_ref_base_and_extent (tree, poly_int64 *, poly_int64 *,
 				     poly_int64 *, bool *);
 extern tree get_ref_base_and_extent_hwi (tree, HOST_WIDE_INT *,

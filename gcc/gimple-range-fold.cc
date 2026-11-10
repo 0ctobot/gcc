@@ -37,6 +37,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "omp-general.h"
 #include "cfgloop.h"
 #include "tree-ssa-loop.h"
+#include "tree-dfa.h"
 #include "tree-scalar-evolution.h"
 #include "langhooks.h"
 #include "vr-values.h"
@@ -1360,6 +1361,29 @@ ctor_ref_range::accumulate_range_from_missing_constructor_elt ()
   m_r.union_ (zero);
 }
 
+// Return true if ARRAY, which is a part of a variable, is the last thing in
+// that variable.  Nothing in the variable can be read with an index past its
+// end then.  A flexible array can only have an initializer if it's a member of
+// the variable itself, and no other member can follow it there.
+
+static bool
+array_ends_decl_p (tree array)
+{
+  tree size = TYPE_SIZE_UNIT (TREE_TYPE (array));
+  if (!size)
+    return (TREE_CODE (array) == COMPONENT_REF
+	    && DECL_P (TREE_OPERAND (array, 0)));
+
+  poly_int64 offset;
+  tree decl = get_addr_base_and_unit_offset (array, &offset);
+  return (decl
+	  && DECL_P (decl)
+	  && poly_int_tree_p (size)
+	  && poly_int_tree_p (DECL_SIZE_UNIT (decl))
+	  && known_eq (offset + wi::to_poly_offset (size),
+		       wi::to_poly_offset (DECL_SIZE_UNIT (decl))));
+}
+
 // Attempt to calculate the range of value loaded by STMT (which must be an
 // assignment) if it is a load from a read-only aggregate variable.  If
 // successful, return true and set the discovered range in R.  Otherwise return
@@ -1389,8 +1413,16 @@ fold_using_range::range_from_readonly_var (vrange &r, gassign *stmt,
   while (TREE_CODE (t) == ARRAY_REF
 	 || TREE_CODE (t) == COMPONENT_REF)
     {
+      /* An index that can leave a member array may load from the members
+	 next to the array, which the array's own initializer doesn't
+	 describe.  */
+      tree array = TREE_OPERAND (t, 0);
+      if (handled_component_p (array)
+	  && ref_indexes_short_array_p (t, array)
+	  && !array_ends_decl_p (array))
+	return false;
       component_path.safe_push (t);
-      t = TREE_OPERAND (t, 0);
+      t = array;
     }
   component_path.reverse ();
   if (component_path.is_empty ()
