@@ -76,6 +76,9 @@ along with GCC; see the file COPYING3.  If not see
 #include "opts.h"
 #include "gimple-range.h"
 #include "rtl-iter.h"
+#include "ipa-utils.h"
+#include "ipa-modref-tree.h"
+#include "ipa-modref.h"
 
 /* Some systems use __main in a way incompatible with its use in gcc, in these
    cases use the macros NAME__MAIN to give a quoted symbol and SYMBOL__MAIN to
@@ -721,6 +724,39 @@ vars_ssa_cache::dump (FILE *file)
   fputc ('\n', file);
 }
 
+/* Return true if the result of call C can hold an address in a variable that
+   argument I points to and can still be in use after the end of that variable's
+   scope.  The results of most const and pure functions, like a length or a
+   count, can't, and they shouldn't keep the variable from sharing its stack
+   slot.  */
+
+static bool
+call_result_outlives_arg_p (gcall *c, unsigned i)
+{
+  /* Points-to analysis relies on this flag for the result of a call too.
+     EAF_UNUSED doesn't tell the same, since __builtin_assume_aligned has it for
+     the argument that it returns.  */
+  if (gimple_call_arg_flags (c, i) & EAF_NOT_RETURNED_DIRECTLY)
+    return false;
+
+  int flags = gimple_call_flags (c);
+  if (flags & ECF_CONST)
+    return true;
+  if (!(flags & ECF_PURE))
+    return false;
+
+  /* The end of the scope changes memory, so FRE can only reuse the result of a
+     pure call after it if IPA modref knows what the callee reads.  FRE looks at
+     the same summary as this, since a scope only gets a second copy when a loop
+     is unrolled or peeled.  That's after IPA, and by then only the summary of
+     the current function can still change.  */
+  tree callee = gimple_call_fndecl (c);
+  if (callee && recursive_call_p (current_function_decl, callee))
+    return true;
+  modref_summary *summary = get_modref_function_summary (c, NULL);
+  return summary && !summary->global_memory_read;
+}
+
 /* Returns the filled in cache for NAME.
    This will fill in the cache if it does not exist already.
    Returns an empty for ssa names that can't contain pointers
@@ -810,11 +846,36 @@ vars_ssa_cache::operator() (tree name)
 	{
 	  /* operand 0 is the lhs. */
 	  for (unsigned i = 1; i < gimple_num_ops (g); i++)
-	    work_list.safe_push (std::make_pair (gimple_op (a, i), use));
+	    {
+	      tree op = gimple_op (a, i);
+	      /* A const call can return the address inside a complex or vector
+		 value, as .ADD_OVERFLOW does, and then the call is only reached
+		 through one of these wrapped around its result.  */
+	      if (TREE_CODE (op) == REALPART_EXPR
+		  || TREE_CODE (op) == IMAGPART_EXPR
+		  || TREE_CODE (op) == BIT_FIELD_REF
+		  || TREE_CODE (op) == VIEW_CONVERT_EXPR)
+		op = TREE_OPERAND (op, 0);
+	      work_list.safe_push (std::make_pair (op, use));
+	    }
 	}
       else if (gphi *p = dyn_cast <gphi *> (g))
 	for (unsigned i = 0; i < gimple_phi_num_args (p); ++i)
 	  work_list.safe_push (std::make_pair (gimple_phi_arg_def (p, i), use));
+      /* A const or pure call can return a pointer derived from one of its
+	 arguments, as in an accessor returning &p->f.  LIM can hoist a const
+	 call out of a loop just like &p->f itself, and FRE can reuse the result
+	 of either kind of call after the variable's scope has ended.  Both leave
+	 the result as the only mention of the variable, so walk the arguments
+	 too.  Other calls stay where they are, and so does the mention of the
+	 variable in their arguments.  */
+      else if (gcall *c = dyn_cast <gcall *> (g))
+	{
+	  for (unsigned i = 0; i < gimple_call_num_args (c); ++i)
+	    if (call_result_outlives_arg_p (c, i))
+	      work_list.safe_push (std::make_pair (gimple_call_arg (c, i),
+						   use));
+	}
     }
 
   /* Update the cache. Note a loop is needed as phi nodes could
