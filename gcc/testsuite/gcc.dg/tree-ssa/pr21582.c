@@ -1,5 +1,6 @@
 /* { dg-do link }  */
-/* { dg-options "-O2 -fdump-tree-vrp1" }  */
+/* { dg-options "-O2 -fdump-tree-vrp1 -fdelete-null-pointer-checks" }  */
+/* { dg-skip-if "" keeps_null_pointer_checks } */
 
 void link_error (void);
 
