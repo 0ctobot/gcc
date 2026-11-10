@@ -52,8 +52,14 @@ proc lto_handle_diagnostics_for_file { name filename messages_for_file text opts
 	# This is to ensure that we have the correct file/line combination.
 	# This imposes the restriction that the filename can't contain
 	# any regexp control characters.  We have to strip the path, since
-	# e.g. the '+' in "g++.dg" wouldn't be valid.
-	set pat "(^|\n)(\[^\n\]+$filename_without_path$line\[^\n\]*($pattern)\[^\n\]*\n?)+"
+	# e.g. the '+' in "g++.dg" wouldn't be valid.  A directive for line 0
+	# expects a message without a location, which has no filename either.
+	if { $line == "" } {
+	    set location ""
+	} else {
+	    set location "$filename_without_path$line"
+	}
+	set pat "(^|\n)(\[^\n\]+$location\[^\n\]*($pattern)\[^\n\]*\n?)+"
 	if {[regsub -all $pat $text "\n" text]} {
 	    set text [string trimleft $text]
 	    set ok pass

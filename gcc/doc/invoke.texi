@@ -16199,6 +16199,12 @@ and trying to override this at link time with a conflicting value
 is ignored.  This includes options such as @option{-freg-struct-return}
 and @option{-fpcc-struct-return}.
 
+If any compilation unit uses @option{-ffixed-@var{reg}}, the register is
+reserved in all of them.  @option{-fcall-used-@var{reg}} and
+@option{-fcall-saved-@var{reg}} only take effect at link time if all
+compilation units use the same option for the register.  GCC warns if the
+compilation units don't agree about a register.
+
 Optimization options such as @option{-ffp-contract}, @option{-ftrapv}
 or @option{-fno-strict-aliasing} are recorded for each function and keep
 the setting of the translation unit the function came from.
