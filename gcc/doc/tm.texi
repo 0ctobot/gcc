@@ -5436,6 +5436,15 @@ Don't define this hook if it would always return @code{NULL}.
 If it is defined, the other hooks in this group have to be defined as well.
 @end deftypefn
 
+@deftypefn {Target Hook} bool TARGET_SHRINK_WRAP_SEPARATE_COMPONENTS_P (void)
+This hook should return false if it's already known that no component can
+be separately shrink-wrapped in the current function.  Unlike
+@code{TARGET_SHRINK_WRAP_GET_SEPARATE_COMPONENTS}, it is also called before
+the frame is laid out, since the register allocator needs to know if a
+callee-saved register can be saved away from the prologue.  The default
+definition returns true.
+@end deftypefn
+
 @deftypefn {Target Hook} sbitmap TARGET_SHRINK_WRAP_COMPONENTS_FOR_BB (basic_block)
 This hook should return an @code{sbitmap} with the bits set for those
 components where either the prologue component has to be executed before

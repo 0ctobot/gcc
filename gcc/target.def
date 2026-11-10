@@ -7298,6 +7298,17 @@ If it is defined, the other hooks in this group have to be defined as well.",
  NULL)
 
 DEFHOOK
+(separate_components_p,
+ "This hook should return false if it's already known that no component can\n\
+be separately shrink-wrapped in the current function.  Unlike\n\
+@code{TARGET_SHRINK_WRAP_GET_SEPARATE_COMPONENTS}, it is also called before\n\
+the frame is laid out, since the register allocator needs to know if a\n\
+callee-saved register can be saved away from the prologue.  The default\n\
+definition returns true.",
+ bool, (void),
+ hook_bool_void_true)
+
+DEFHOOK
 (components_for_bb,
  "This hook should return an @code{sbitmap} with the bits set for those\n\
 components where either the prologue component has to be executed before\n\

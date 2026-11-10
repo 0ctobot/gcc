@@ -30650,18 +30650,11 @@ ix86_cannot_copy_insn_p (rtx_insn *insn)
 #undef TARGET_DOCUMENTATION_NAME
 #define TARGET_DOCUMENTATION_NAME "x86"
 
-/* Implement TARGET_SHRINK_WRAP_GET_SEPARATE_COMPONENTS.  */
-sbitmap
-ix86_get_separate_components (void)
+/* Implement TARGET_SHRINK_WRAP_SEPARATE_COMPONENTS_P.  */
+
+static bool
+ix86_separate_components_p (void)
 {
-  HOST_WIDE_INT offset, to_allocate;
-  sbitmap components = sbitmap_alloc (FIRST_PSEUDO_REGISTER);
-  bitmap_clear (components);
-  struct machine_function *m = cfun->machine;
-
-  offset = m->frame.stack_pointer_offset;
-  to_allocate = offset - m->frame.sse_reg_save_offset;
-
   /* Shrink wrap separate uses MOV, which means APX PPX cannot be used.
      Experiments show that APX PPX can speed up the prologue.  If the function
      does not exit early during actual execution, then using APX PPX is faster.
@@ -30696,9 +30689,46 @@ ix86_get_separate_components (void)
   if ((TARGET_APX_PPX && !crtl->calls_eh_return)
       || cfun->machine->func_type != TYPE_NORMAL
       || TARGET_SEH
-      || crtl->stack_realign_needed
-      || m->call_ms2sysv)
-    return components;
+      || cfun->machine->call_ms2sysv)
+    return false;
+
+  /* Until ix86_finalize_stack_frame_flags has run, stack_realign_needed is
+     also set for a function that merely has a vector pseudo wider than the
+     incoming stack boundary, even if that pseudo never gets a stack slot.
+     Check the stack slots that exist so far instead, in the same way.  */
+  bool stack_realign = crtl->stack_realign_needed;
+  if (!crtl->stack_realign_finalized)
+    {
+      unsigned int incoming_stack_boundary
+	= MAX (crtl->parm_stack_boundary, ix86_incoming_stack_boundary);
+      unsigned int stack_alignment
+	= (crtl->is_leaf && !ix86_current_function_calls_tls_descriptor
+	   ? crtl->max_used_stack_slot_alignment
+	   : crtl->stack_alignment_needed);
+      stack_realign = incoming_stack_boundary < stack_alignment;
+    }
+  if (stack_realign)
+    return false;
+
+  /* The frame has at least the size of its stack slots.  That alone can put
+     every save out of reach or rule out saving registers with MOV.  Pass a
+     nonzero size, since a frame without slots isn't known to stay empty.  */
+  HOST_WIDE_INT size = ix86_get_frame_size ();
+  size = MAX (size, 1);
+  return size <= 0x7fff && !save_regs_using_push_pop (size, size);
+}
+
+/* Implement TARGET_SHRINK_WRAP_GET_SEPARATE_COMPONENTS.  */
+sbitmap
+ix86_get_separate_components (void)
+{
+  HOST_WIDE_INT offset, to_allocate;
+  sbitmap components = sbitmap_alloc (FIRST_PSEUDO_REGISTER);
+  bitmap_clear (components);
+  struct machine_function *m = cfun->machine;
+
+  offset = m->frame.stack_pointer_offset;
+  to_allocate = offset - m->frame.sse_reg_save_offset;
 
   /* Since shrink wrapping separate uses MOV instead of PUSH/POP.
      Disable shrink wrap separate when MOV is prohibited.  With MOV,
@@ -30824,6 +30854,8 @@ ix86_set_handled_components (sbitmap components)
 
 #undef TARGET_SHRINK_WRAP_GET_SEPARATE_COMPONENTS
 #define TARGET_SHRINK_WRAP_GET_SEPARATE_COMPONENTS ix86_get_separate_components
+#undef TARGET_SHRINK_WRAP_SEPARATE_COMPONENTS_P
+#define TARGET_SHRINK_WRAP_SEPARATE_COMPONENTS_P ix86_separate_components_p
 #undef TARGET_SHRINK_WRAP_COMPONENTS_FOR_BB
 #define TARGET_SHRINK_WRAP_COMPONENTS_FOR_BB ix86_components_for_bb
 #undef TARGET_SHRINK_WRAP_DISQUALIFY_COMPONENTS

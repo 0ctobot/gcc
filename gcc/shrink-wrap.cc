@@ -1775,7 +1775,8 @@ use_shrink_wrapping_separate (void)
 {
   if (!(SHRINK_WRAPPING_ENABLED && flag_shrink_wrap_separate
 	&& optimize_function_for_speed_p (cfun)
-	&& targetm.shrink_wrap.get_separate_components))
+	&& targetm.shrink_wrap.get_separate_components
+	&& targetm.shrink_wrap.separate_components_p ()))
     return false;
 
   /* We don't handle "strange" functions.  */
