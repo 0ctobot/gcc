@@ -714,6 +714,18 @@ lshift_cheap_p (bool speed_p)
   return cheap[speed_p];
 }
 
+/* Return true if the target needs just one instruction for a popcount in
+   word_mode, going by its cost.  A target without such an instruction can
+   still have an optab that expands to a sequence of instructions.  */
+
+bool
+popcount_cheap_p (void)
+{
+  rtx reg = gen_raw_REG (word_mode, LAST_VIRTUAL_REGISTER + 1);
+  return (set_src_cost (gen_rtx_POPCOUNT (word_mode, reg), word_mode, true)
+	  <= COSTS_N_INSNS (1));
+}
+
 /* If MODE is not VOIDmode, return true if vector conversion optab OP supports
    that mode, given that the second mode is always an integer vector.
    If MODE is VOIDmode, return true if OP supports any vector mode.  */

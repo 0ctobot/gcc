@@ -16649,6 +16649,17 @@ aarch64_rtx_costs (rtx x, machine_mode mode, int outer ATTRIBUTE_UNUSED,
 
       return false;
 
+    case POPCOUNT:
+      /* Without CSSC and Advanced SIMD, popcount<mode>2 expands to 11
+	 instructions, one of which is a multiplication.  */
+      if (!TARGET_CSSC && !TARGET_SIMD)
+	{
+	  *cost = COSTS_N_INSNS (11);
+	  if (speed)
+	    *cost += extra_cost->mult[mode == DImode].simple;
+	}
+      return false;
+
     case CTZ:
       if (VECTOR_MODE_P (mode))
 	{

@@ -4072,6 +4072,65 @@ compute_final_value_from_loop_phi_latch (class loop *loop,
   return NULL_TREE;
 }
 
+/* Callback for walk_tree.  Return *TP if it's a call that counts bits.  */
+
+static tree
+find_popcount (tree *tp, int *, void *)
+{
+  if (TREE_CODE (*tp) != CALL_EXPR)
+    return NULL_TREE;
+
+  switch (get_call_combined_fn (*tp))
+    {
+    CASE_CFN_POPCOUNT:
+      return *tp;
+
+    default:
+      return NULL_TREE;
+    }
+}
+
+/* Return true if LOOP can't be removed by final value replacement, either
+   since a statement in it writes to memory or has another side effect, or
+   since one of the values that leave it through EXIT into EX_LOOP is neither
+   an integer nor a pointer or isn't known to SCEV.  */
+
+static bool
+loop_needed_p (class loop *loop, edge exit, class loop *ex_loop)
+{
+  basic_block *body = get_loop_body (loop);
+  bool side_effects_p = false;
+  for (unsigned int i = 0; i < loop->num_nodes && !side_effects_p; i++)
+    for (gimple_stmt_iterator gsi = gsi_start_bb (body[i]);
+	 !gsi_end_p (gsi) && !side_effects_p; gsi_next (&gsi))
+      side_effects_p = (gimple_vdef (gsi_stmt (gsi))
+			|| gimple_has_side_effects (gsi_stmt (gsi)));
+  free (body);
+  if (side_effects_p)
+    return true;
+
+  for (gphi_iterator psi = gsi_start_phis (exit->dest); !gsi_end_p (psi);
+       gsi_next (&psi))
+    {
+      tree def = PHI_ARG_DEF_FROM_EDGE (psi.phi (), exit);
+      if (virtual_operand_p (def))
+	continue;
+      if (!POINTER_TYPE_P (TREE_TYPE (def))
+	  && !INTEGRAL_TYPE_P (TREE_TYPE (def)))
+	return true;
+
+      bool folded_casts;
+      def = analyze_scalar_evolution_in_loop (ex_loop, loop, def,
+					      &folded_casts);
+      def = compute_overall_effect_of_inner_loop (ex_loop, def);
+      if (!tree_does_not_contain_chrecs (def)
+	  || chrec_contains_symbols_defined_in_loop (def, ex_loop->num))
+	return true;
+    }
+
+  return false;
+}
+
 /* Do final value replacement for LOOP, return true if we did anything.  */
 
 bool
@@ -4194,7 +4253,12 @@ final_value_replacement_loop (class loop *loop)
 
 	     he probably knows that n is not large, and does not want it
 	     to be turned into n %= 45.  */
-	  || expression_expensive_p (def, &cond_overflow_p))
+	  || expression_expensive_p (def, &cond_overflow_p)
+	  /* Counting in a loop that stays anyway takes one instruction per
+	     iteration, so only a popcount that's as cheap can replace it.  */
+	  || (!popcount_cheap_p ()
+	      && walk_tree_without_duplicates (&def, find_popcount, NULL)
+	      && loop_needed_p (loop, exit, ex_loop)))
 	{
 	  if (dump_file && (dump_flags & TDF_DETAILS))
 	    {
