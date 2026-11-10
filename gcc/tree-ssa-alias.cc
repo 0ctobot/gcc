@@ -2116,6 +2116,67 @@ view_converted_memref_p (tree base)
 	  != 1);
 }
 
+/* Return true if the part of TYPE at [OFFSET, OFFSET + SIZE) may hold a link of
+   a linked list, which is a pointer to data.  LIMIT is the number of structure
+   members that can still be looked at.  When it runs out, assume that there's a
+   link.  */
+
+static bool
+may_hold_list_link_p (tree type, poly_int64 offset, poly_int64 size, int &limit)
+{
+  if (POINTER_TYPE_P (type))
+    return !FUNC_OR_METHOD_TYPE_P (TREE_TYPE (type));
+
+  /* Don't bother to find out which elements of an array are accessed.  */
+  if (TREE_CODE (type) == ARRAY_TYPE)
+    return may_hold_list_link_p (TREE_TYPE (type), 0, -1, limit);
+
+  if (!RECORD_OR_UNION_TYPE_P (type))
+    return false;
+
+  if (!COMPLETE_TYPE_P (type))
+    return true;
+
+  for (tree field = TYPE_FIELDS (type); field; field = DECL_CHAIN (field))
+    if (TREE_CODE (field) == FIELD_DECL)
+      {
+	if (limit-- == 0 || !tree_fits_shwi_p (DECL_FIELD_OFFSET (field)))
+	  return true;
+
+	/* The last member of a structure and any member of a union can end in
+	   an array that has more elements than its type says.  */
+	poly_int64 field_size;
+	if (!DECL_CHAIN (field)
+	    || TREE_CODE (type) != RECORD_TYPE
+	    || !DECL_SIZE (field)
+	    || !poly_int_tree_p (DECL_SIZE (field), &field_size))
+	  field_size = -1;
+
+	HOST_WIDE_INT pos = int_bit_position (field);
+	if (ranges_maybe_overlap_p (offset, size, pos, field_size)
+	    && may_hold_list_link_p (TREE_TYPE (field), offset - pos, size,
+				     limit))
+	  return true;
+      }
+  return false;
+}
+
+/* Return true if a pointer that points below the variable DECL may be used to
+   access [OFFSET, OFFSET + SIZE) in it.  Linux's container_of () builds such a
+   pointer from the address of a list head, and code that's built with
+   -fno-strict-aliasing relies on accesses through it reaching the list head.
+   Any pointer can be one of these, e.g., the result of a function that isn't
+   inlined.  However, there's no list entry around the list head, which is why
+   only the links in the list head are accessed this way.  */
+
+static bool
+reachable_from_below_p (tree decl, poly_int64 offset, poly_int64 size)
+{
+  int limit = 64;
+  return (!flag_strict_aliasing
+	  && may_hold_list_link_p (TREE_TYPE (decl), offset, size, limit));
+}
+
 /* Return true if an indirect reference based on *PTR1 constrained
    to [OFFSET1, OFFSET1 + MAX_SIZE1) may alias a variable based on BASE2
    constrained to [OFFSET2, OFFSET2 + MAX_SIZE2).  *PTR1 and BASE2 have
@@ -2152,7 +2213,8 @@ indirect_ref_may_alias_decl_p (tree ref1 ATTRIBUTE_UNUSED, tree base1,
      ???  IVOPTs creates bases that do not honor this restriction,
      so do not apply this optimization for TARGET_MEM_REFs.  */
   if (TREE_CODE (base1) != TARGET_MEM_REF
-      && !ranges_maybe_overlap_p (offset1 + moff, -1, offset2, max_size2))
+      && !ranges_maybe_overlap_p (offset1 + moff, -1, offset2, max_size2)
+      && !reachable_from_below_p (base2, offset2, max_size2))
     return false;
 
   /* If the pointer based access is bigger than the variable they cannot
@@ -2162,7 +2224,8 @@ indirect_ref_may_alias_decl_p (tree ref1 ATTRIBUTE_UNUSED, tree base1,
   poly_int64 dsize2;
   if (known_size_p (size1)
       && poly_int_tree_p (DECL_SIZE (base2), &dsize2)
-      && known_lt (dsize2, size1))
+      && known_lt (dsize2, size1)
+      && !reachable_from_below_p (base2, offset2, max_size2))
     return false;
 
   /* They also cannot alias if the pointer may not point to the decl.  */
