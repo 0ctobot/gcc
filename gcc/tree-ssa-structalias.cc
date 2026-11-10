@@ -1961,6 +1961,114 @@ shadow_walk_function (shadow_walk &w, varinfo_t fi)
   shadow_walk_finish (w);
 }
 
+/* One of the callback sets as a points-to solution, which is the same for all
+   calls that can leave the partition.  */
+
+class callback_solution
+{
+public:
+  callback_solution (varinfo_t cb, bitmap global_reach);
+  void add_to (pt_solution *);
+
+private:
+  pt_solution m_pt;
+
+  /* The union of M_PT's variables with each set of variables that M_PT has
+     been added to so far.  Most calls have the same few sets.  */
+  hash_map<bitmap, bitmap> m_merged;
+};
+
+/* Translate the callback set CB, which is IPA_CALLBACK_USES or
+   IPA_CALLBACK_CLOBBERS.  Leave out the automatic variables that aren't in
+   GLOBAL_REACH, the objects reachable from global memory, ESCAPED and
+   NONLOCAL.  Code called back from outside of the partition starts out with
+   nothing but those, so it can't get a pointer to such a local in any
+   activation that's live across the call.  The callback sets only have such
+   a local because a function that can be called back accesses its own
+   locals, or those its callers pass down by address, and when it runs as a
+   callback, those belong to activations that the callback itself creates.  */
+
+callback_solution::callback_solution (varinfo_t cb, bitmap global_reach)
+  : m_pt (find_what_var_points_to (NULL_TREE, cb))
+{
+  if (m_pt.anything || !m_pt.vars)
+    return;
+
+  auto_bitmap skip;
+  bitmap_iterator bi;
+  unsigned i;
+  EXECUTE_IF_SET_IN_BITMAP (get_varinfo (var_rep[cb->id])->solution, 0, i, bi)
+    {
+      varinfo_t v = get_varinfo (i);
+      if (v->decl
+	  && auto_var_p (v->decl)
+	  && !bitmap_bit_p (global_reach, shadow_walk_first_field (v)->id))
+	{
+	  bitmap_set_bit (skip, DECL_PT_UID (v->decl));
+	  if (v->shadow_var_uid != 0)
+	    bitmap_set_bit (skip, v->shadow_var_uid);
+	}
+    }
+
+  /* The bitmap can be shared with other solutions, so don't change it.  The
+     locals that are left have shadow variables, so unless it's empty, the
+     result contains something that isn't local to the function that makes the
+     call.  */
+  bitmap vars = BITMAP_GGC_ALLOC ();
+  bitmap_and_compl (vars, m_pt.vars, skip);
+  m_pt.vars = vars;
+  if (!bitmap_empty_p (vars))
+    m_pt.vars_contains_nonlocal = true;
+}
+
+/* Add the callback set to *DEST, the use or clobber set of a call that can
+   leave the partition, directly or through its callees.  *DEST must not be
+   modified in place afterwards since its bitmap is shared.  */
+
+void
+callback_solution::add_to (pt_solution *dest)
+{
+  pt_solution flags = m_pt;
+  flags.vars = NULL;
+  pt_solution_ior_into (dest, &flags);
+  if (dest->anything || !m_pt.vars)
+    return;
+  if (!dest->vars)
+    {
+      dest->vars = m_pt.vars;
+      return;
+    }
+
+  /* Build the result in a new bitmap, since other solutions can share the
+     one of *DEST.  Share the result as well rather than keeping a copy per
+     call.  */
+  bitmap &result = m_merged.get_or_insert (dest->vars);
+  if (!result)
+    {
+      result = BITMAP_GGC_ALLOC ();
+      bitmap_ior (result, m_pt.vars, dest->vars);
+      if (bitmap shared = shared_bitmap_lookup (result))
+	{
+	  bitmap_clear (result);
+	  result = shared;
+	}
+      else
+	shared_bitmap_add (result);
+    }
+  dest->vars = result;
+}
+
+/* Return whether the part of function info FI at offset PART points to
+   IPA_CALLBACK_MARKER, meaning that the function can leave the partition,
+   directly or through its callees.  */
+
+static bool
+callback_marked_p (varinfo_t fi, unsigned part)
+{
+  varinfo_t vi = get_varinfo (var_rep[first_vi_for_offset (fi, part)->id]);
+  return bitmap_bit_p (vi->solution, ipa_callback_marker->id);
+}
+
 /* Execute the driver for IPA PTA.  */
 static unsigned int
 ipa_pta_execute (void)
@@ -2069,10 +2177,13 @@ ipa_pta_execute (void)
 	     "maybe leaking into recursive invocations of their containing "
 	     "functions\n", shadow_var_cnt);
 
-  /* Compute the global points-to sets for ESCAPED.
-     ???  Note that the computed escape set is not correct
-     for the whole unit as we fail to consider graph edges to
-     externally visible functions.  */
+  /* Compute the global points-to sets for ESCAPED.  ESCAPED doesn't include
+     what the functions that code outside of the partition can call use and
+     clobber, so calls that leave the partition add the callback sets to their
+     use and clobber sets below.  The shadow UIDs are final now, so those sets
+     only need to be translated once.  */
+  callback_solution callback_uses (ipa_callback_uses, global_reach);
+  callback_solution callback_clobbers (ipa_callback_clobbers, global_reach);
   ipa_escaped_pt = find_what_var_points_to (NULL, get_varinfo (escaped_id));
 
   /* Make sure the ESCAPED solution (which is used as placeholder in
@@ -2095,6 +2206,12 @@ ipa_pta_execute (void)
 	continue;
 
       fn = DECL_STRUCT_FUNCTION (node->decl);
+
+      /* We have to re-set the final-solution cache for each function because
+	 what is a "global" is dependent on function context.  */
+      final_solutions->empty ();
+      obstack_free (&final_solutions_obstack, NULL);
+      gcc_obstack_init (&final_solutions_obstack);
 
       /* Compute the points-to sets for pointer SSA_NAMEs.  */
       FOR_EACH_VEC_ELT (*fn->gimple_df->ssa_names, i, ptr)
@@ -2146,6 +2263,11 @@ ipa_pta_execute (void)
 		  *gimple_call_use_set (stmt)
 		     = find_what_var_points_to
 			 (node->decl, first_vi_for_offset (fi, fi_uses));
+		  /* The callee can leave the partition and be called back.  */
+		  if (callback_marked_p (fi, fi_clobbers))
+		    callback_clobbers.add_to (gimple_call_clobber_set (stmt));
+		  if (callback_marked_p (fi, fi_uses))
+		    callback_uses.add_to (gimple_call_use_set (stmt));
 		}
 	      /* Handle direct calls to external functions.  */
 	      else if (decl && (!fi || fi->decl))
@@ -2170,6 +2292,9 @@ ipa_pta_execute (void)
 		      *pt = ipa_escaped_pt;
 		      pt->nonlocal = 1;
 		    }
+		  /* The callee can call back into the partition.  */
+		  if (!(gimple_call_flags (stmt) & ECF_CONST))
+		    callback_uses.add_to (pt);
 
 		  pt = gimple_call_clobber_set (stmt);
 		  if (gimple_call_flags (stmt) &
@@ -2192,6 +2317,9 @@ ipa_pta_execute (void)
 		      *pt = ipa_escaped_pt;
 		      pt->nonlocal = 1;
 		    }
+		  if (!(gimple_call_flags (stmt)
+			& (ECF_CONST|ECF_PURE|ECF_NOVOPS)))
+		    callback_clobbers.add_to (pt);
 		}
 	      /* Handle indirect calls.  */
 	      else if ((fi = get_fi_for_callee (stmt)))
@@ -2213,6 +2341,7 @@ ipa_pta_execute (void)
 		      bitmap_iterator bi;
 		      unsigned i;
 		      struct pt_solution *uses, *clobbers;
+		      bool cb_uses = false, cb_clobbers = false;
 
 		      uses = gimple_call_use_set (stmt);
 		      clobbers = gimple_call_clobber_set (stmt);
@@ -2230,6 +2359,9 @@ ipa_pta_execute (void)
 			      uses->ipa_escaped = 1;
 			      clobbers->nonlocal = 1;
 			      clobbers->ipa_escaped = 1;
+			      /* The callee can call back into the
+				 partition.  */
+			      cb_uses = cb_clobbers = true;
 			      continue;
 			    }
 
@@ -2239,6 +2371,7 @@ ipa_pta_execute (void)
 				      (node->decl,
 				       first_vi_for_offset (vi, fi_uses));
 			      pt_solution_ior_into (uses, &sol);
+			      cb_uses |= callback_marked_p (vi, fi_uses);
 			    }
 			  if (!clobbers->anything)
 			    {
@@ -2246,8 +2379,16 @@ ipa_pta_execute (void)
 				      (node->decl,
 				       first_vi_for_offset (vi, fi_clobbers));
 			      pt_solution_ior_into (clobbers, &sol);
+			      cb_clobbers
+				|= callback_marked_p (vi, fi_clobbers);
 			    }
 			}
+		      /* Add the callback sets last, since their bitmaps are
+			 shared from then on.  */
+		      if (cb_uses)
+			callback_uses.add_to (uses);
+		      if (cb_clobbers)
+			callback_clobbers.add_to (clobbers);
 		    }
 		}
 	      else
@@ -2256,15 +2397,12 @@ ipa_pta_execute (void)
 	}
 
       fn->gimple_df->ipa_pta = true;
-
-      /* We have to re-set the final-solution cache after each function
-	 because what is a "global" is dependent on function context.  */
-      final_solutions->empty ();
-      obstack_free (&final_solutions_obstack, NULL);
-      gcc_obstack_init (&final_solutions_obstack);
     }
 
   delete_points_to_sets ();
+  ipa_callback_uses = NULL;
+  ipa_callback_clobbers = NULL;
+  ipa_callback_marker = NULL;
 
   in_ipa_mode = 0;
 
