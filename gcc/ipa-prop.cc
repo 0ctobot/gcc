@@ -5412,6 +5412,13 @@ ipa_find_agg_cst_from_init (tree scalar, HOST_WIDE_INT offset, bool by_ref, tree
       if (TREE_CODE (scalar) != ADDR_EXPR)
 	return NULL_TREE;
       scalar = TREE_OPERAND (scalar, 0);
+
+      /* An address at the start of a variable that doesn't name a member, as
+	 built by ipa_get_jf_ancestor_result, reads from the same place.  */
+      if (TREE_CODE (scalar) == MEM_REF
+	  && integer_zerop (TREE_OPERAND (scalar, 1))
+	  && TREE_CODE (TREE_OPERAND (scalar, 0)) == ADDR_EXPR)
+	scalar = TREE_OPERAND (TREE_OPERAND (scalar, 0), 0);
     }
 
   poly_int64 byte_offset = 0;
