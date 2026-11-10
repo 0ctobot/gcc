@@ -532,6 +532,16 @@ get_ref_base_and_extent (tree exp, poly_int64 *poffset,
 		tree atype = TREE_TYPE (TREE_OPERAND (exp, 0));
 		tree asize = TYPE_SIZE (atype);
 		tree esize = TYPE_SIZE (TREE_TYPE (atype));
+		/* If the access within an element already runs past the end
+		   of the element, as it does for a constant index past the end
+		   of an array at the end of the element, then it can leave the
+		   whole array from the last element.  */
+		if (known_size_p (maxsize)
+		    && esize
+		    && poly_int_tree_p (esize)
+		    && maybe_gt (bit_offset + maxsize,
+				 wi::to_poly_offset (esize)))
+		  maxsize = -1;
 		bool inner_unbounded = !known_size_p (maxsize);
 		/* We need to adjust maxsize to the whole array bitsize.
 		   But we can subtract any constant offset seen so far,
@@ -595,10 +605,10 @@ get_ref_base_and_extent (tree exp, poly_int64 *poffset,
 		    wide_int max = vr.upper_bound ();
 		    /* Try to constrain maxsize with range information.  The
 		       range only bounds this index though.  If the access
-		       within an element was already unbounded, such as a [1]
-		       array at the end of the element that runs into the
-		       storage after the last element, then the index range
-		       doesn't bound the access.  */
+		       within an element isn't bounded by the element, such as
+		       one to a [1] array at the end of the element that runs
+		       into the storage after the last element, then the index
+		       range doesn't bound the access.  */
 		    offset_int omax
 		      = offset_int::from (max, TYPE_SIGN (TREE_TYPE (index)));
 		    if (!inner_unbounded
