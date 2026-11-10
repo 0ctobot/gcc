@@ -203,6 +203,21 @@ typedef hash_table<vn_phi_hasher> vn_phi_table_type;
 typedef vn_phi_table_type::iterator vn_phi_iterator_type;
 
 
+/* Return true if the values VAL1 and VAL2, which compare equal, can replace
+   each other.  The addresses of two members at the same offset compare equal,
+   but the members' object sizes differ, so keep them apart until the object
+   sizes have been computed.  */
+
+static bool
+vn_values_interchangeable_p (tree val1, tree val2)
+{
+  return (TREE_CODE (val1) != ADDR_EXPR
+	  || TREE_CODE (val2) != ADDR_EXPR
+	  || (cfun->curr_properties & PROP_objsz)
+	  || operand_equal_p (val1, val2,
+			      OEP_PURE_SAME | OEP_ADDRESS_OF_SAME_FIELD));
+}
+
 /* Compare two reference operands P1 and P2 for equality.  Return true if
    they are equal, and false otherwise.  */
 
@@ -221,6 +236,10 @@ vn_reference_op_eq (const void *p1, const void *p2)
 	  && expressions_equal_p (vro1->op0, vro2->op0)
 	  && expressions_equal_p (vro1->op1, vro2->op1)
 	  && expressions_equal_p (vro1->op2, vro2->op2)
+	  /* An address can be an argument of a call.  */
+	  && (vro1->opcode != ADDR_EXPR
+	      || !vro1->op0
+	      || vn_values_interchangeable_p (vro1->op0, vro2->op0))
 	  && (vro1->opcode != CALL_EXPR || vro1->clique == vro2->clique));
 }
 
@@ -779,6 +798,21 @@ vn_reference_compute_hash (const vn_reference_t vr1)
   return result;
 }
 
+/* OPS1 and OPS2 are the operands of two address computations.  Return true if
+   both addresses point to the same place in the same member or array.  The
+   address of an array element points into that array.  */
+
+static bool
+vn_addresses_same_member_p (const vec<vn_reference_op_s> &ops1,
+			    const vec<vn_reference_op_s> &ops2)
+{
+  unsigned int i = ops1[1].opcode == ARRAY_REF ? 2 : 1;
+  unsigned int j = ops2[1].opcode == ARRAY_REF ? 2 : 1;
+  poly_int64 off1 = i == 2 ? ops1[1].off : 0;
+  poly_int64 off2 = j == 2 ? ops2[1].off : 0;
+  return known_eq (off1, off2) && vn_reference_op_eq (&ops1[i], &ops2[j]);
+}
+
 /* Return true if reference operations VR1 and VR2 are equivalent.  This
    means they have the same set of operands and vuses.  If LEXICAL
    is true then the full access path has to be the same.  */
@@ -863,6 +897,15 @@ vn_reference_eq (const_vn_reference_t const vr1, const_vn_reference_t const vr2,
   else if (TYPE_MODE (vr1->type) != TYPE_MODE (vr2->type)
 	   && (!mode_can_transfer_bits (TYPE_MODE (vr1->type))
 	       || !mode_can_transfer_bits (TYPE_MODE (vr2->type))))
+    return false;
+
+  /* Addresses with the same offset compare equal below, but their object
+     sizes differ if they point into different members, so keep them apart
+     until the object sizes have been computed.  */
+  if (vr1->operands[0].opcode == ADDR_EXPR
+      && vr2->operands[0].opcode == ADDR_EXPR
+      && !(cfun->curr_properties & PROP_objsz)
+      && !vn_addresses_same_member_p (vr1->operands, vr2->operands))
     return false;
 
   i = 0;
@@ -3041,7 +3084,8 @@ vn_reference_lookup_3 (ao_ref *ref, tree vuse, void *data_,
 		  if (TREE_CODE (rhs) == SSA_NAME)
 		    rhs = SSA_VAL (rhs);
 		  if (vnresult->result
-		      && operand_equal_p (vnresult->result, rhs, 0))
+		      && operand_equal_p (vnresult->result, rhs, 0)
+		      && vn_values_interchangeable_p (vnresult->result, rhs))
 		    return vnresult;
 		}
 	    }
@@ -4673,8 +4717,13 @@ vn_nary_op_eq (const_vn_nary_op_t const vno1, const_vn_nary_op_t const vno2)
       || !types_compatible_p (vno1->type, vno2->type))
     return false;
 
+  /* A pointer computed from the address of a member has an object size that
+     depends on the member.  */
+  bool pointer = POINTER_TYPE_P (vno1->type);
   for (i = 0; i < vno1->length; ++i)
-    if (!expressions_equal_p (vno1->op[i], vno2->op[i]))
+    if (!expressions_equal_p (vno1->op[i], vno2->op[i])
+	|| (pointer
+	    && !vn_values_interchangeable_p (vno1->op[i], vno2->op[i])))
       return false;
 
   /* BIT_INSERT_EXPR has an implicit operand as the type precision
@@ -5198,6 +5247,16 @@ cond_stmts_equal_p (gcond *cond1, tree lhs1, tree rhs1,
 	      && expressions_equal_p (rhs1, lhs2)));
 }
 
+/* Return true if the arguments ARG1 and ARG2 of two PHIs being compared are
+   equal.  */
+
+static bool
+vn_phi_args_equal_p (tree arg1, tree arg2)
+{
+  return (expressions_equal_p (arg1, arg2, false)
+	  && vn_values_interchangeable_p (arg1, arg2));
+}
+
 /* Compare two phi entries for equality, ignoring VN_TOP arguments.  */
 
 static int
@@ -5270,10 +5329,10 @@ vn_phi_eq (const_vn_phi_t const vp1, const_vn_phi_t const vp2)
 	       only match VN_TOP == VN_TOP for now, we could allow
 	       VN_TOP on the not prevailing PHI though.  See for example
 	       PR102920.  */
-	    if (! expressions_equal_p (vp1->phiargs[te1->dest_idx],
-				       vp2->phiargs[te2->dest_idx], false)
-		|| ! expressions_equal_p (vp1->phiargs[fe1->dest_idx],
-					  vp2->phiargs[fe2->dest_idx], false))
+	    if (! vn_phi_args_equal_p (vp1->phiargs[te1->dest_idx],
+				       vp2->phiargs[te2->dest_idx])
+		|| ! vn_phi_args_equal_p (vp1->phiargs[fe1->dest_idx],
+					  vp2->phiargs[fe2->dest_idx]))
 	      return false;
 
 	    return true;
@@ -5298,7 +5357,7 @@ vn_phi_eq (const_vn_phi_t const vp1, const_vn_phi_t const vp2)
       tree phi2op = vp2->phiargs[i];
       if (phi1op == phi2op)
 	continue;
-      if (!expressions_equal_p (phi1op, phi2op, false))
+      if (!vn_phi_args_equal_p (phi1op, phi2op))
 	return false;
     }
 
@@ -6470,7 +6529,8 @@ visit_reference_op_store (tree lhs, tree op, gimple *stmt)
       tree result = vnresult->result;
       gcc_checking_assert (TREE_CODE (result) != SSA_NAME
 			   || result == SSA_VAL (result));
-      resultsame = expressions_equal_p (result, op);
+      resultsame = (expressions_equal_p (result, op)
+		    && vn_values_interchangeable_p (result, op));
       if (resultsame)
 	{
 	  /* If the TBAA state isn't compatible for downstream reads
@@ -6629,7 +6689,8 @@ visit_phi (gimple *phi, bool *inserted, bool backedges_varying_p)
 	    sameval = def;
 	    sameval_e = e;
 	  }
-	else if (expressions_equal_p (def, sameval))
+	else if (expressions_equal_p (def, sameval)
+		 && vn_values_interchangeable_p (def, sameval))
 	  sameval_e = NULL;
 	else if (virtual_operand_p (def))
 	  {
@@ -6643,6 +6704,7 @@ visit_phi (gimple *phi, bool *inserted, bool backedges_varying_p)
 	       which we cannot do in expressions_equal_p.  */
 	    if (TREE_CODE (def) == ADDR_EXPR
 		&& TREE_CODE (sameval) == ADDR_EXPR
+		&& (cfun->curr_properties & PROP_objsz)
 		&& sameval_base != (void *)-1)
 	      {
 		if (!sameval_base)
@@ -7690,7 +7752,8 @@ eliminate_dom_walker::eliminate_stmt (basic_block b, gimple_stmt_iterator *gsi)
 	rhs = VN_INFO (rhs)->valnum;
       gassign *ass;
       if (val
-	  && (operand_equal_p (val, rhs, 0)
+	  && ((operand_equal_p (val, rhs, 0)
+	       && vn_values_interchangeable_p (val, rhs))
 	      /* Due to the bitfield lookups above we can get bit
 		 interpretations of the same RHS as values here.  Those
 		 are redundant as well.  */

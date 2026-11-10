@@ -3805,7 +3805,7 @@ cond_if_else_store_replacement_1 (basic_block then_bb, basic_block else_bb,
   /* 2) Create a PHI node at the join block, with one argument
 	holding the old RHS, and the other holding the temporary
 	where we stored the old memory contents.  */
-  if (operand_equal_p (then_rhs, else_rhs))
+  if (operand_equal_for_phi_arg_p (then_rhs, else_rhs))
     name = then_rhs;
   else
     {

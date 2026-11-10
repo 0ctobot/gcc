@@ -10414,8 +10414,9 @@ make_forwarders_with_degenerate_phis (function *fn, bool skip_ifcvtable)
       bool any_equal = false;
       for (unsigned i = 1; i < args.length (); ++i)
 	if (hash == args[i].second
-	    && operand_equal_p (PHI_ARG_DEF_FROM_EDGE (phi, args[i - 1].first),
-				PHI_ARG_DEF_FROM_EDGE (phi, args[i].first)))
+	    && operand_equal_for_phi_arg_p
+		 (PHI_ARG_DEF_FROM_EDGE (phi, args[i - 1].first),
+		  PHI_ARG_DEF_FROM_EDGE (phi, args[i].first)))
 	  {
 	    args[i].second = args[i - 1].second;
 	    any_equal = true;
@@ -10457,9 +10458,9 @@ make_forwarders_with_degenerate_phis (function *fn, bool skip_ifcvtable)
 		    = PHI_ARG_DEF_FROM_EDGE (phi2, args[start].first);
 		  for (unsigned j = start + 1; j < i; ++j)
 		    {
-		      if (!operand_equal_p (start_arg,
-					    PHI_ARG_DEF_FROM_EDGE
-					      (phi2, args[j].first)))
+		      if (!operand_equal_for_phi_arg_p
+			     (start_arg,
+			      PHI_ARG_DEF_FROM_EDGE (phi2, args[j].first)))
 			{
 			  /* Another PHI might have a shorter set of
 			     equivalent args.  Go for that.  */
