@@ -1536,17 +1536,56 @@ try_generate_gimple_bb (scop_p scop, basic_block bb)
   return new_gimple_poly_bb (bb, drs, reads, writes);
 }
 
+/* Called via walk_tree.  Return *TP if it's an SSA name that's defined in the
+   region DATA.  */
+
+static tree
+find_name_defined_in_region (tree *tp, int *walk_subtrees, void *data)
+{
+  if (TREE_CODE (*tp) != SSA_NAME)
+    return NULL_TREE;
+
+  *walk_subtrees = 0;
+  return (defined_in_sese_p (*tp, *static_cast<sese_l *> (data))
+	  ? *tp : NULL_TREE);
+}
+
+/* Return true if the address of the base object of DR uses a value that's
+   defined in REGION.  The base object then moves while REGION iterates, so the
+   access functions don't tell all the elements that DR can access apart.
+   dr_analyze_indices leaves the index of an outer array and the pointer in the
+   base object when an array member that's indexed can extend past its declared
+   end, or when it's in a union.  A pointer that isn't a function of the
+   iteration, such as one that's loaded from memory, always stays there.  */
+
+static bool
+dr_base_moves_in_region_p (const data_reference_p dr, sese_l &region)
+{
+  return walk_tree (&DR_BASE_OBJECT (dr), find_name_defined_in_region,
+		    &region, NULL) != NULL_TREE;
+}
+
 /* Compute alias-sets for all data references in DRS.  */
 
 static bool
 build_alias_set (scop_p scop)
 {
   int num_vertices = scop->drs.length ();
-  struct graph *g = new_graph (num_vertices);
   dr_info *dr1, *dr2;
   int i, j;
   int *all_vertices;
 
+  /* A store whose base moves can write to the same element in two iterations
+     with different indices, even if nothing else aliases it.  Two aliasing
+     references need equal bases below and at least one of them is a store when
+     their order matters, so checking the stores is enough.  */
+  FOR_EACH_VEC_ELT (scop->drs, i, dr1)
+    if (DR_IS_WRITE (dr1->dr)
+	&& DR_NUM_DIMENSIONS (dr1->dr) != 0
+	&& dr_base_moves_in_region_p (dr1->dr, scop->scop_info->region))
+      return false;
+
+  struct graph *g = new_graph (num_vertices);
   struct loop *nest
     = find_common_loop (scop->scop_info->region.entry->dest->loop_father,
 			scop->scop_info->region.exit->src->loop_father);
