@@ -66,6 +66,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "symtab-thunks.h"
 #include "symtab-clones.h"
 #include "asan.h"
+#include "tree-sra.h"
 
 /* I'm not real happy about this, but we need to handle gimple and
    non-gimple trees.  */
@@ -6184,6 +6185,16 @@ copy_decl_for_dup_finish (copy_body_data *id, tree decl, tree copy)
 			   DECL_ATTRIBUTES (copy));
 	  id->dst_simt_vars->safe_push (copy);
 	}
+      /* If only the options of the function we're inlining from zero the
+	 padding of its variables, SRA can't tell from the options of the new
+	 function that the padding of the copy has to be kept.  */
+      if (VAR_P (copy)
+	  && AGGREGATE_TYPE_P (TREE_TYPE (copy))
+	  && zeroes_local_padding_p (id->src_fn)
+	  && !zeroes_local_padding_p (id->dst_fn))
+	DECL_ATTRIBUTES (copy)
+	  = tree_cons (get_identifier ("zeroed padding"), NULL,
+		       DECL_ATTRIBUTES (copy));
     }
 
   return copy;
