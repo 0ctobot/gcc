@@ -430,6 +430,35 @@ bitpos_of_field (const tree fdecl)
 }
 
 
+/* Add constraint expressions of type TYPE to *RESULTS for ANYOFFSET and for
+   all fields of the variable that VI is a field of, except for VI itself.
+   Together with VI, they represent an address before the start of the
+   variable.
+
+   No field can represent such an address.  Using the first field instead would
+   put the address too far into the variable, and adding a positive offset to
+   it later would then select the wrong field.  This happens when Linux's
+   container_of () is applied to a list head that isn't embedded in an entry,
+   and the head is accessed through the list member of the result.  ANYOFFSET
+   makes that later offset select all fields instead.  */
+
+static void
+push_constraints_for_any_offset (varinfo_t vi, constraint_expr_type type,
+				 vec<ce_s> *results)
+{
+  struct constraint_expr c;
+  c.type = type;
+  c.offset = 0;
+  for (varinfo_t temp = get_varinfo (vi->head); temp; temp = vi_next (temp))
+    if (temp != vi)
+      {
+	c.var = temp->id;
+	results->safe_push (c);
+      }
+  c.var = anyoffset_id;
+  results->safe_push (c);
+}
+
 /* Get constraint expressions for offsetting PTR by OFFSET.  Stores the
    resulting constraint expressions in *RESULTS.  */
 
@@ -476,6 +505,12 @@ get_constraint_for_ptr_offset (tree ptr, tree offset,
   if (rhsoffset == 0)
     return;
 
+  /* If the offset of PTR is already unknown, then adding a known one to it
+     doesn't change that.  */
+  for (const constraint_expr &r : *results)
+    if (r.type == ADDRESSOF && r.var == anyoffset_id)
+      rhsoffset = UNKNOWN_OFFSET;
+
   /* As we are eventually appending to the solution do not use
      vec::iterate here.  */
   n = results->length ();
@@ -490,36 +525,22 @@ get_constraint_for_ptr_offset (tree ptr, tree offset,
 	  && curr->is_full_var)
 	;
       else if (c.type == ADDRESSOF
-	       /* If we do not know the offset add all subfields.  */
-	       && rhsoffset == UNKNOWN_OFFSET)
-	{
-	  varinfo_t temp = get_varinfo (curr->head);
-	  do
-	    {
-	      struct constraint_expr c2;
-	      c2.var = temp->id;
-	      c2.type = ADDRESSOF;
-	      c2.offset = 0;
-	      if (c2.var != c.var)
-		results->safe_push (c2);
-	      temp = vi_next (temp);
-	    }
-	  while (temp);
-	}
+	       /* If we do not know the offset, or if the address is before the
+		  start of the variable, add all subfields.  */
+	       && (rhsoffset == UNKNOWN_OFFSET
+		   || (rhsoffset < 0
+		       && ((unsigned HOST_WIDE_INT) -rhsoffset
+			   > curr->offset))))
+	push_constraints_for_any_offset (curr, ADDRESSOF, results);
       else if (c.type == ADDRESSOF)
 	{
 	  varinfo_t temp;
 	  unsigned HOST_WIDE_INT offset = curr->offset + rhsoffset;
 
-	  /* If curr->offset + rhsoffset is less than zero adjust it.  */
-	  if (rhsoffset < 0
-	      && curr->offset < offset)
-	    offset = 0;
-
 	  /* We have to include all fields that overlap the current
 	     field shifted by rhsoffset.  And we include at least
-	     the last or the first field of the variable to represent
-	     reachability of off-bound addresses, in particular &object + 1,
+	     the last field of the variable to represent reachability
+	     of off-bound addresses, in particular &object + 1,
 	     conservatively correct.  */
 	  temp = first_or_preceding_vi_for_offset (curr, offset);
 	  c.var = temp->id;
@@ -648,6 +669,15 @@ get_constraint_for_component_ref (tree t, vec<ce_s> *results,
       && get_varinfo (result.var)->is_full_var)
     /* For single-field vars do not bother about the offset.  */
     result.offset = 0;
+  else if (result.type == SCALAR
+	   && address_p
+	   && maybe_lt (bitpos, 0))
+    /* The address is before the start of the variable, like the address of a
+       member that precedes the list member in the result of Linux's
+       container_of () applied to a list head that isn't embedded in an
+       entry.  */
+    push_constraints_for_any_offset (get_varinfo (result.var), SCALAR,
+				     results);
   else if (result.type == SCALAR)
     {
       /* In languages like C, you can access one past the end of an
@@ -3850,6 +3880,7 @@ init_base_vars (void)
   varinfo_t var_escaped_return;
   varinfo_t var_storedanything;
   varinfo_t var_integer;
+  varinfo_t var_anyoffset;
 
   /* Variable ID zero is reserved and should be NULL.  */
   varmap.safe_push (NULL);
@@ -4028,6 +4059,20 @@ init_base_vars (void)
   /* This does not use process_constraint, which would rewrite it to
      ESCAPED = &ANYTHING.  */
   constraints.safe_push (new_constraint (lhs, rhs));
+
+  /* Create the ANYOFFSET variable, used to represent that a pointer can be
+     at any offset from the variables that it points to, including before
+     their start.  Adding a constant offset to such a pointer, or accessing
+     memory at a constant offset from it, selects all fields of these
+     variables.  */
+  var_anyoffset = new_var_info (NULL_TREE, "ANYOFFSET", false);
+  gcc_assert (var_anyoffset->id == anyoffset_id);
+  var_anyoffset->is_artificial_var = 1;
+  var_anyoffset->offset = 0;
+  var_anyoffset->size = ~0;
+  var_anyoffset->fullsize = ~0;
+  var_anyoffset->is_special_var = 1;
+  var_anyoffset->may_have_pointers = 0;
 }
 
 /* Associate node with varinfo DATA.  Worker for

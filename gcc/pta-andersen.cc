@@ -452,6 +452,21 @@ set_union_with_increment (bitmap to, bitmap delta, HOST_WIDE_INT inc,
     {
       delta = solution_set_expand (delta, expanded_delta);
       changed |= bitmap_ior_into (to, delta);
+
+      /* The result can also be before a variable that's split into fields.  */
+      if (!bitmap_bit_p (to, anyoffset_id))
+	EXECUTE_IF_SET_IN_BITMAP (delta, 0, i, bi)
+	  {
+	    varinfo_t vi = get_varinfo (i);
+	    if (!vi->is_artificial_var
+		&& !vi->is_unknown_size_var
+		&& !vi->is_full_var)
+	      {
+		bitmap_set_bit (to, anyoffset_id);
+		changed = true;
+		break;
+	      }
+	  }
       return changed;
     }
 
@@ -471,12 +486,18 @@ set_union_with_increment (bitmap to, bitmap delta, HOST_WIDE_INT inc,
 	  HOST_WIDE_INT fieldoffset = vi->offset + inc;
 	  unsigned HOST_WIDE_INT size = vi->size;
 
-	  /* If the offset makes the pointer point to before the
-	     variable use offset zero for the field lookup.  */
+	  /* If the offset makes the pointer point to before the variable, then
+	     no field can represent it, and its offset from the variable is
+	     unknown from then on.  See push_constraints_for_any_offset.  */
 	  if (fieldoffset < 0)
-	    vi = get_varinfo (vi->head);
-	  else
-	    vi = first_or_preceding_vi_for_offset (vi, fieldoffset);
+	    {
+	      for (vi = get_varinfo (vi->head); vi; vi = vi_next (vi))
+		changed |= bitmap_set_bit (to, vi->id);
+	      changed |= bitmap_set_bit (to, anyoffset_id);
+	      continue;
+	    }
+
+	  vi = first_or_preceding_vi_for_offset (vi, fieldoffset);
 
 	  do
 	    {
@@ -858,7 +879,7 @@ build_succ_graph (void)
 
   /* Add edges from STOREDANYTHING to all nodes that can receive pointers.  */
   t = find (storedanything_id);
-  for (i = integer_id + 1; i < FIRST_REF_NODE; ++i)
+  for (i = anyoffset_id + 1; i < FIRST_REF_NODE; ++i)
     {
       if (get_varinfo (i)->may_have_pointers)
 	add_graph_edge (graph, find (i), t);
@@ -1065,6 +1086,17 @@ solve_add_graph_edge (constraint_graph_t graph, unsigned int to,
   return false;
 }
 
+/* Return the offset to apply to the solution of the pointer in EXPR.  That's
+   the offset in EXPR, unless the pointer already has an unknown offset.  */
+
+static HOST_WIDE_INT
+solution_offset (const constraint_expr &expr)
+{
+  if (bitmap_bit_p (get_varinfo (expr.var)->solution, anyoffset_id))
+    return UNKNOWN_OFFSET;
+  return expr.offset;
+}
+
 /* Process a constraint C that represents x = *(y + off), using DELTA as the
    starting solution for y.  */
 
@@ -1077,7 +1109,7 @@ do_sd_constraint (constraint_graph_t graph, constraint_t c,
   bitmap sol = get_varinfo (lhs)->solution;
   unsigned int j;
   bitmap_iterator bi;
-  HOST_WIDE_INT roffset = c->rhs.offset;
+  HOST_WIDE_INT roffset = solution_offset (c->rhs);
 
   /* Our IL does not allow this.  */
   gcc_checking_assert (c->lhs.offset == 0);
@@ -1152,7 +1184,7 @@ do_ds_constraint (constraint_t c, bitmap delta, bitmap *expanded_delta)
   bitmap sol = get_varinfo (rhs)->solution;
   unsigned int j;
   bitmap_iterator bi;
-  HOST_WIDE_INT loff = c->lhs.offset;
+  HOST_WIDE_INT loff = solution_offset (c->lhs);
   bool escaped_p = false;
 
   /* Our IL does not allow this.  */
@@ -1273,7 +1305,7 @@ do_complex_constraint (constraint_graph_t graph, constraint_t c, bitmap delta,
 			   && c->rhs.offset != 0 && c->lhs.offset == 0);
       tmp = get_varinfo (c->lhs.var)->solution;
 
-      flag = set_union_with_increment (tmp, delta, c->rhs.offset,
+      flag = set_union_with_increment (tmp, delta, solution_offset (c->rhs),
 				       expanded_delta);
 
       if (flag)
@@ -2280,6 +2312,12 @@ solve_graph (constraint_graph_t graph)
 	      solution = vi->solution;
 	      solution_empty = bitmap_empty_p (solution);
 
+	      /* If the offset of this pointer has just become unknown, then the
+		 complex constraints have to be processed again for the
+		 variables that were already in its solution.  */
+	      if (bitmap_bit_p (pts, anyoffset_id))
+		bitmap_copy (pts, solution);
+
 	      /* Process the complex constraints.  */
 	      hash_set<constraint_t> *cvisited = nullptr;
 	      if (flag_checking)
@@ -2479,19 +2517,19 @@ solve_constraints (void)
   /* Sort varinfos so that ones that cannot be pointed to are last.
      This makes bitmaps more efficient.  */
   unsigned int *map = XNEWVEC (unsigned int, varmap.length ());
-  for (unsigned i = 0; i < integer_id + 1; ++i)
+  for (unsigned i = 0; i < anyoffset_id + 1; ++i)
     map[i] = i;
   /* Start with address-taken vars, followed by not address-taken vars
      to move vars never appearing in the points-to solution bitmaps last.  */
-  unsigned j = integer_id + 1;
-  for (unsigned i = integer_id + 1; i < varmap.length (); ++i)
+  unsigned j = anyoffset_id + 1;
+  for (unsigned i = anyoffset_id + 1; i < varmap.length (); ++i)
     if (varmap[varmap[i]->head]->address_taken)
       map[i] = j++;
-  for (unsigned i = integer_id + 1; i < varmap.length (); ++i)
+  for (unsigned i = anyoffset_id + 1; i < varmap.length (); ++i)
     if (! varmap[varmap[i]->head]->address_taken)
       map[i] = j++;
   /* Shuffle varmap according to map.  */
-  for (unsigned i = integer_id + 1; i < varmap.length (); ++i)
+  for (unsigned i = anyoffset_id + 1; i < varmap.length (); ++i)
     {
       while (map[varmap[i]->id] != i)
 	std::swap (varmap[i], varmap[map[varmap[i]->id]]);

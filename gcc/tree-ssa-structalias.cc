@@ -1646,7 +1646,7 @@ compute_dependence_clique (void)
 	      restrict_var = oi;
 	    }
 	  /* NULL is the only other valid points-to entry.  */
-	  else if (oi->id != nothing_id)
+	  else if (oi->id != nothing_id && oi->id != anyoffset_id)
 	    {
 	      restrict_var = NULL;
 	      break;

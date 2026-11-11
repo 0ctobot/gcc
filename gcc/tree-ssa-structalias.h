@@ -32,7 +32,7 @@ enum constraint_expr_type {SCALAR, DEREF, ADDRESSOF};
    and used as terminator for the sub-variable chain.  */
 enum { nothing_id = 1, anything_id = 2, string_id = 3,
        escaped_id = 4, nonlocal_id = 5, escaped_return_id = 6,
-       storedanything_id = 7, integer_id = 8 };
+       storedanything_id = 7, integer_id = 8, anyoffset_id = 9 };
 
 /* In IPA mode there are varinfos for different aspects of reach
    function designator.  One for the points-to set of the return
