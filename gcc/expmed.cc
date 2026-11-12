@@ -802,6 +802,36 @@ store_bit_field_1 (rtx str_rtx, poly_uint64 bitsize, poly_uint64 bitnum,
 	return true;
     }
 
+  /* A word of a hard register that's wider than a word can't be written on
+     its own.  Writing the low word doesn't preserve the rest of the register,
+     and there's no subreg for the words above it.  Words of a pseudo can be
+     written one by one.  Therefore, when OP0 consists of several hard registers
+     like that and the field doesn't cover them completely, do the store on a
+     pseudo of the same mode and copy the whole value back.  */
+  if (REG_P (op0) && HARD_REGISTER_P (op0))
+    {
+      machine_mode mode = GET_MODE (op0);
+      unsigned int nregs = hard_regno_nregs (REGNO (op0), mode);
+      poly_uint64 regbits;
+      if (nregs != 1
+	  && multiple_p (GET_MODE_BITSIZE (mode), nregs, &regbits)
+	  && maybe_gt (regbits, (unsigned) BITS_PER_WORD)
+	  && (!multiple_p (bitnum, regbits) || !multiple_p (bitsize, regbits)))
+	{
+	  rtx_insn *last = get_last_insn ();
+	  rtx temp = copy_to_reg (op0);
+	  if (!store_bit_field_1 (temp, bitsize, bitnum, bitregion_start,
+				  bitregion_end, fieldmode, value, reverse,
+				  fallback_p, undefined_p))
+	    {
+	      delete_insns_since (last);
+	      return false;
+	    }
+	  emit_move_insn (op0, temp);
+	  return true;
+	}
+    }
+
   /* If the target is a register, overwriting the entire object, or storing
      a full-word or multi-word field can be done with just a SUBREG.  */
   if (!MEM_P (op0)
