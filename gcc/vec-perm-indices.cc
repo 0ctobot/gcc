@@ -300,6 +300,32 @@ tree_to_vec_perm_builder (vec_perm_builder *builder, tree cst)
     if (!tree_fits_poly_int64_p (VECTOR_CST_ENCODED_ELT (cst, i)))
       return false;
 
+  /* The elements of a stepped pattern in a VECTOR_CST wrap in the precision of
+     the element type, so an 8-bit { 1, 2, 3, ... } goes from 255 back to 0.
+     The builder extrapolates the same encoding without wrapping and would see
+     256 there instead, which selects from the wrong input when there are two
+     inputs of 256 elements each.  Add a fixed-length selector element by
+     element to avoid that.  Its elements are unsigned numbers even when the
+     element type is signed, as in lower_vec_perm, so an 8-bit -1 selects
+     element 255.  Variable-length selectors are always read in the unwrapped
+     form, as vec_perm_indices::new_vector explains.  */
+  unsigned HOST_WIDE_INT nelts;
+  if (TYPE_VECTOR_SUBPARTS (TREE_TYPE (cst)).is_constant (&nelts))
+    {
+      builder->new_vector (nelts, nelts, 1);
+      for (unsigned HOST_WIDE_INT i = 0; i < nelts; ++i)
+	{
+	  tree elt = vector_cst_elt (cst, i);
+	  if (TREE_CODE (elt) == INTEGER_CST)
+	    builder->quick_push (widest_int::from (wi::to_wide (elt),
+						   UNSIGNED).to_shwi ());
+	  else
+	    builder->quick_push (wi::to_poly_wide (elt).force_shwi ());
+	}
+      builder->finalize ();
+      return true;
+    }
+
   builder->new_vector (TYPE_VECTOR_SUBPARTS (TREE_TYPE (cst)),
 		       VECTOR_CST_NPATTERNS (cst),
 		       VECTOR_CST_NELTS_PER_PATTERN (cst));

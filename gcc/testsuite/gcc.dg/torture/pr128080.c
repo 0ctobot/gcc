@@ -19,7 +19,8 @@ f (void)
 {
   /* c[i] = b[255 - i].  */
   V c = __builtin_shufflevector (b, b, R64 (0), R64 (64), R64 (128), R64 (192));
-  /* Index -1 selects element 511 of { x, c }, i.e. c[255] = b[0].  */
+  /* Index -1 is 255, since the indices are unsigned even if their type isn't.
+     That selects x[255] and not c[255] = b[0].  */
   V m = { 0, -1 };
   r = __builtin_shuffle (x, c, m);
 }
@@ -33,7 +34,7 @@ main ()
       b[i] = 2;
     }
   f ();
-  if (r[0] != 1 || r[1] != 2)
+  if (r[0] != 1 || r[1] != 1)
     __builtin_abort ();
   return 0;
 }
