@@ -42,6 +42,52 @@ along with GCC; see the file COPYING3.  If not see
 
 /* Extended folder for chrecs.  */
 
+/* Return true if multiplying STEP, the step of an evolution, by the constant
+   CST in TYPE overflows for a constant coefficient of STEP.  The product of a
+   polynomial step doesn't show this, since a coefficient that wraps to zero
+   disappears from it.  */
+
+static bool
+chrec_step_multiply_overflows_p (tree type, tree step, tree cst)
+{
+  if (CONVERT_EXPR_P (step)
+      && tree_nop_conversion_p (type, TREE_TYPE (TREE_OPERAND (step, 0))))
+    step = TREE_OPERAND (step, 0);
+
+  if (TREE_CODE (step) == POLYNOMIAL_CHREC)
+    return (chrec_step_multiply_overflows_p (type, CHREC_LEFT (step), cst)
+	    || chrec_step_multiply_overflows_p (type, CHREC_RIGHT (step),
+						cst));
+
+  if (TREE_CODE (step) != INTEGER_CST)
+    return false;
+
+  wi::overflow_type ovf = wi::OVF_NONE;
+  wi::mul (wi::to_wide (step), wi::to_wide (cst), TYPE_SIGN (type), &ovf);
+  return ovf != wi::OVF_NONE;
+}
+
+/* Return STEP, the step of an evolution, multiplied by -1 in TYPE.  */
+
+static tree
+chrec_fold_negate_step (tree type, tree step)
+{
+  if (SCALAR_FLOAT_TYPE_P (type))
+    return chrec_fold_multiply (type, step, build_real (type, dconstm1));
+
+  /* When a coefficient of a polynomial step overflows, chrec_fold_multiply
+     returns a conversion from the unsigned type.  Its value is only right
+     modulo the precision of TYPE, which isn't enough for a step when overflow
+     is undefined.  */
+  tree minus_one = build_int_cst_type (type, -1);
+  if (INTEGRAL_TYPE_P (type)
+      && TYPE_OVERFLOW_UNDEFINED (type)
+      && chrec_step_multiply_overflows_p (type, step, minus_one))
+    return chrec_dont_know;
+
+  return chrec_fold_multiply (type, step, minus_one);
+}
+
 /* Fold the addition of two polynomial functions.  */
 
 static inline tree
@@ -80,10 +126,7 @@ chrec_fold_plus_poly_poly (enum tree_code code,
 	return build_polynomial_chrec
 	  (CHREC_VARIABLE (poly1),
 	   chrec_fold_minus (type, poly0, CHREC_LEFT (poly1)),
-	   chrec_fold_multiply (type, CHREC_RIGHT (poly1),
-				SCALAR_FLOAT_TYPE_P (type)
-				? build_real (type, dconstm1)
-				: build_int_cst_type (type, -1)));
+	   chrec_fold_negate_step (type, CHREC_RIGHT (poly1)));
     }
 
   if (flow_loop_nested_p (loop1, loop0))
@@ -123,6 +166,27 @@ chrec_fold_plus_poly_poly (enum tree_code code,
 	(type, CHREC_LEFT (poly0), CHREC_LEFT (poly1));
       right = chrec_fold_minus
 	(type, CHREC_RIGHT (poly0), CHREC_RIGHT (poly1));
+    }
+
+  /* When overflow is undefined, users such as niter's bound inference take a
+     constant step as exact.  The step isn't exact if folding it overflowed,
+     which is lost below when it wrapped to zero.  It isn't exact either if
+     one of the steps is converted from an unsigned type.  The steps are folded
+     in that type then, so the constant is only right modulo its precision.
+     The difference of two equal steps is zero in any case.  */
+  if (INTEGRAL_TYPE_P (type)
+      && TYPE_OVERFLOW_UNDEFINED (type)
+      && TREE_CODE (right) == INTEGER_CST)
+    {
+      tree step0 = CHREC_RIGHT (poly0);
+      tree step1 = CHREC_RIGHT (poly1);
+      STRIP_NOPS (step0);
+      STRIP_NOPS (step1);
+      if (TREE_OVERFLOW (right)
+	  || ((TYPE_UNSIGNED (TREE_TYPE (step0))
+	       || TYPE_UNSIGNED (TREE_TYPE (step1)))
+	      && (code == PLUS_EXPR || !integer_zerop (right))))
+	return chrec_dont_know;
     }
 
   if (chrec_zerop (right))
@@ -189,6 +253,34 @@ chrec_fold_multiply_poly_poly (tree type,
   if (!evolution_function_is_invariant_p (CHREC_RIGHT (poly0), var)
       || !evolution_function_is_invariant_p (CHREC_RIGHT (poly1), var))
     return chrec_dont_know;
+
+  /* The step a*d + b*c + b*d is the difference between the first two values of
+     the product, and 2*b*d is the difference between consecutive steps.
+     Either can overflow TYPE even when no value of the product does.  With
+     undefined overflow, users such as niter's bound inference take the folded
+     coefficients as exact, which bounds the loop wrongly once one of them has
+     wrapped.  Check constant coefficients in widest_int and give up if one
+     doesn't fit TYPE.  2*b*d doesn't depend on the initial values, so check it
+     even if those aren't constant.  */
+  if (INTEGRAL_TYPE_P (type)
+      && TYPE_OVERFLOW_UNDEFINED (type)
+      && TREE_CODE (CHREC_RIGHT (poly0)) == INTEGER_CST
+      && TREE_CODE (CHREC_RIGHT (poly1)) == INTEGER_CST)
+    {
+      widest_int b = wi::to_widest (CHREC_RIGHT (poly0));
+      widest_int d = wi::to_widest (CHREC_RIGHT (poly1));
+      if (!wi::fits_to_tree_p (b * d * 2, type))
+	return chrec_dont_know;
+      if (TREE_CODE (CHREC_LEFT (poly0)) == INTEGER_CST
+	  && TREE_CODE (CHREC_LEFT (poly1)) == INTEGER_CST)
+	{
+	  widest_int a = wi::to_widest (CHREC_LEFT (poly0));
+	  widest_int c = wi::to_widest (CHREC_LEFT (poly1));
+	  if (!wi::fits_to_tree_p (a * c, type)
+	      || !wi::fits_to_tree_p (a * d + b * c + b * d, type))
+	    return chrec_dont_know;
+	}
+    }
 
   /* "a*c".  */
   t0 = chrec_fold_multiply (type, CHREC_LEFT (poly0), CHREC_LEFT (poly1));
@@ -331,10 +423,7 @@ chrec_fold_plus_1 (enum tree_code code, tree type,
 	    return build_polynomial_chrec
 	      (CHREC_VARIABLE (op1),
 	       chrec_fold_minus (type, op0, CHREC_LEFT (op1)),
-	       chrec_fold_multiply (type, CHREC_RIGHT (op1),
-				    SCALAR_FLOAT_TYPE_P (type)
-				    ? build_real (type, dconstm1)
-				    : build_int_cst_type (type, -1)));
+	       chrec_fold_negate_step (type, CHREC_RIGHT (op1)));
 
 	CASE_CONVERT:
 	  if (tree_contains_chrecs (op1, NULL))
@@ -485,29 +574,24 @@ chrec_fold_multiply (tree type,
 	     the addition does not have the same behavior on overflow.
 	     Using unsigned arithmetic in that case causes too many performance
 	     regressions, but catch the constant case where the multiplication
-	     of the step overflows.  */
+	     of the step or of one of its coefficients overflows.  */
 	  if (INTEGRAL_TYPE_P (type)
 	      && TYPE_OVERFLOW_UNDEFINED (type)
-	      && !integer_zerop (CHREC_LEFT (op0))
 	      && TREE_CODE (op1) == INTEGER_CST
-	      && TREE_CODE (CHREC_RIGHT (op0)) == INTEGER_CST)
+	      && (!integer_zerop (CHREC_LEFT (op0))
+		  || TREE_CODE (CHREC_RIGHT (op0)) != INTEGER_CST)
+	      && chrec_step_multiply_overflows_p (type, CHREC_RIGHT (op0),
+						  op1))
 	    {
-	      wi::overflow_type ovf = wi::OVF_NONE;
-	      wide_int res
-		= wi::mul (wi::to_wide (CHREC_RIGHT (op0)),
-			   wi::to_wide (op1), TYPE_SIGN (type), &ovf);
-	      if (ovf != wi::OVF_NONE)
-		{
-		  tree utype = unsigned_type_for (type);
-		  tree uop1 = chrec_convert_rhs (utype, op1);
-		  tree uleft0 = chrec_convert_rhs (utype, CHREC_LEFT (op0));
-		  tree uright0 = chrec_convert_rhs (utype, CHREC_RIGHT (op0));
-		  tree left = chrec_fold_multiply (utype, uleft0, uop1);
-		  tree right = chrec_fold_multiply (utype, uright0, uop1);
-		  tree tem = build_polynomial_chrec (CHREC_VARIABLE (op0),
-						     left, right);
-		  return chrec_convert_rhs (type, tem);
-		}
+	      tree utype = unsigned_type_for (type);
+	      tree uop1 = chrec_convert_rhs (utype, op1);
+	      tree uleft0 = chrec_convert_rhs (utype, CHREC_LEFT (op0));
+	      tree uright0 = chrec_convert_rhs (utype, CHREC_RIGHT (op0));
+	      tree left = chrec_fold_multiply (utype, uleft0, uop1);
+	      tree right = chrec_fold_multiply (utype, uright0, uop1);
+	      tree tem = build_polynomial_chrec (CHREC_VARIABLE (op0),
+						 left, right);
+	      return chrec_convert_rhs (type, tem);
 	    }
 	  tree left = chrec_fold_multiply (type, CHREC_LEFT (op0), op1);
 	  tree right = chrec_fold_multiply (type, CHREC_RIGHT (op0), op1);
