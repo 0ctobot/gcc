@@ -32,6 +32,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "optabs-tree.h"
 #include "insn-config.h"
 #include "gimple-pretty-print.h"
+#include "alias.h"
 #include "fold-const.h"
 #include "stor-layout.h"
 #include "cfganal.h"
@@ -5060,6 +5061,35 @@ hoist_adjacent_loads (basic_block bb0, basic_block bb1,
 	 existence of a different one.  */
       if (!operand_equal_p (TREE_OPERAND (ref1, 0), TREE_OPERAND (ref2, 0), 0))
 	continue;
+
+      /* With strict aliasing, reading one field of a record through an
+	 access with a nonzero alias set means the whole record exists, so
+	 the other field can be read too.  Without strict aliasing, or for
+	 an access with alias set zero such as one through a may_alias type,
+	 the access only says that the field it reads exists.  The other
+	 field may then lie past the end of the accessible memory.  Only
+	 hoist such loads when the whole record can be read without
+	 trapping.  An array element inside a declared object can be read as
+	 a whole if one of its fields can, which one of the two arms does.
+	 tree_could_trap_p doesn't know that and rejects every element whose
+	 index isn't a constant, so ask it about the object instead.  That
+	 doesn't work for an array of unknown size or an array that can be
+	 indexed past its bound, such as a [0], [1] or [] member array.  The
+	 object may end in the middle of one of its elements.  */
+      tree rec = TREE_OPERAND (ref1, 0);
+      if (!flag_strict_aliasing || get_alias_set (rec) == 0)
+	{
+	  if (ref_indexes_short_array_p (rec, NULL_TREE))
+	    continue;
+
+	  tree base = rec;
+	  while (TREE_CODE (base) == COMPONENT_REF
+		 || (TREE_CODE (base) == ARRAY_REF
+		     && !array_ref_flexible_size_p (base)))
+	    base = TREE_OPERAND (base, 0);
+	  if (tree_could_trap_p (DECL_P (base) ? base : rec))
+	    continue;
+	}
 
       field1 = TREE_OPERAND (ref1, 1);
       field2 = TREE_OPERAND (ref2, 1);
