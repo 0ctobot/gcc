@@ -2759,6 +2759,13 @@ analyze_agg_content_value (struct ipa_func_body_info *fbi,
       || contains_bitfld_component_ref_p (lhs))
     return;
 
+  /* A store with reverse scalar storage order writes the bytes of the value
+     in the opposite order, while every user of the recorded value takes it
+     to be in native order.  A load of the same bytes in another type, such
+     as a byte copy, would then see them swapped, so don't record the value.  */
+  if (reverse_storage_order_for_component_p (lhs))
+    return;
+
   /* Skip SSA copies.  */
   while (gimple_assign_rhs_class (stmt) == GIMPLE_SINGLE_RHS)
     {
@@ -5460,7 +5467,8 @@ ipa_make_edge_direct_to_target (struct cgraph_edge *ie, tree target,
 
 /* Attempt to locate an interprocedural constant at a given REQ_OFFSET in
    CONSTRUCTOR and return it.  Return NULL if the search fails for some
-   reason.  */
+   reason, or if the constant is stored in reverse storage order, since its
+   value then isn't what a load of the same bytes in native order gives.  */
 
 static tree
 find_constructor_constant_at_offset (tree constructor, HOST_WIDE_INT req_offset)
@@ -5535,7 +5543,10 @@ find_constructor_constant_at_offset (tree constructor, HOST_WIDE_INT req_offset)
 
       if (elt_offset == req_offset
 	  && is_gimple_reg_type (TREE_TYPE (val))
-	  && is_gimple_ip_invariant (val))
+	  && is_gimple_ip_invariant (val)
+	  && (!TYPE_REVERSE_STORAGE_ORDER (type)
+	      || POINTER_TYPE_P (TREE_TYPE (val))
+	      || VECTOR_TYPE_P (TREE_TYPE (val))))
 	return val;
     }
   return NULL;
