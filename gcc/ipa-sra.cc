@@ -3854,9 +3854,11 @@ pull_accesses_from_callee (cgraph_node *caller,
 	{
 	  ipa_argagg_value_list avl (caller_ipcp_ts);
 	  tree value = avl.get_value (param_idx, offset);
-	  if (value && ((tree_to_uhwi (TYPE_SIZE (TREE_TYPE (value)))
-			 / BITS_PER_UNIT)
-			!= argacc->unit_size))
+	  if (value
+	      && (argacc->reverse
+		  || ((tree_to_uhwi (TYPE_SIZE (TREE_TYPE (value)))
+		       / BITS_PER_UNIT)
+		      != argacc->unit_size)))
 	    return " propagated access would conflict with an IPA-CP constant";
 	}
 
@@ -4563,7 +4565,8 @@ adjust_parameter_descriptions (cgraph_node *node, isra_func_summary *ifs)
 
       /* Avoid ICEs on size-mismatched VIEW_CONVERT_EXPRs when callers and
 	 callees don't agree on types in aggregates and we try to do both
-	 IPA-CP and IPA-SRA.  */
+	 IPA-CP and IPA-SRA.  IPA-CP constants are also in native storage order,
+	 so they can't replace an access in reverse storage order.  */
       if (ipcp_ts && desc->split_candidate)
 	{
 	  ipa_argagg_value_list avl (ipcp_ts);
@@ -4573,9 +4576,10 @@ adjust_parameter_descriptions (cgraph_node *node, isra_func_summary *ifs)
 		continue;
 	      tree value = avl.get_value (i, pa->unit_offset);
 	      if (value
-		  && ((tree_to_uhwi (TYPE_SIZE (TREE_TYPE (value)))
-		       / BITS_PER_UNIT)
-		      != pa->unit_size))
+		  && (pa->reverse
+		      || ((tree_to_uhwi (TYPE_SIZE (TREE_TYPE (value)))
+			   / BITS_PER_UNIT)
+			  != pa->unit_size)))
 		{
 		  desc->split_candidate = false;
 		  if (dump_file && (dump_flags & TDF_DETAILS))
