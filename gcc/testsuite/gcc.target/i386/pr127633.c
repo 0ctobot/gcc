@@ -1,6 +1,6 @@
 /* { dg-do run } */
 /* { dg-require-effective-target int32plus } */
-/* { dg-options "-O3 -funroll-all-loops -fno-vect-cost-model" } */
+/* { dg-options "-O3 -funroll-all-loops -fno-vect-cost-model -mno-avx512f" } */
 
 int d, ab = -104, ac, ad = -170, ae = -51, af = -151, ag = -1966532803, ah, ai,
        aj, ak, al, am, an, *ao, v, ap, aq;
