@@ -139,6 +139,9 @@ set_inlining_locations (const diagnostics::context &,
 
 	  location_t bsloc = BLOCK_SOURCE_LOCATION (block);
 	  ilocs.safe_push (bsloc);
+	  /* A call that user code makes through a macro from a system header
+	     is in user code.  */
+	  bsloc = expansion_point_location_if_in_system_header (bsloc);
 	  if (in_system_header_at (bsloc))
 	    ++nsyslocs;
 	}
@@ -154,11 +157,9 @@ set_inlining_locations (const diagnostics::context &,
 	 location for the original location and bump up NSYSLOCS if
 	 it's in a system header since it's not counted above.  */
       location_t sysloc = expansion_point_location_if_in_system_header (loc);
-      if (sysloc != loc)
-	{
-	  loc = sysloc;
-	  ++nsyslocs;
-	}
+      if (sysloc != loc || in_system_header_at (loc))
+	++nsyslocs;
+      loc = sysloc;
     }
   else
     {
