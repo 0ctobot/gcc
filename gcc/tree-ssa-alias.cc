@@ -1643,6 +1643,12 @@ indexes_short_array_p (tree ref)
     return false;
 
   tree index = TREE_OPERAND (ref, 1);
+  /* The C++ front end gives a [0] array the bounds [0, SIZE_MAX] rather
+     than leaving the upper bound open, so recognize one by its size.  */
+  tree size = TYPE_SIZE (TREE_TYPE (TREE_OPERAND (ref, 0)));
+  if (size && integer_zerop (size))
+    return true;
+
   tree low = array_ref_low_bound (ref);
   tree high = array_ref_up_bound (ref);
   if (!high
