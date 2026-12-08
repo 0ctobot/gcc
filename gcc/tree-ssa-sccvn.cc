@@ -5794,10 +5794,14 @@ valueized_wider_op (tree wide_type, tree op, bool allow_truncate)
    name info such as range information of it is not valid.  We can
    still insert the unsimplified expression if VAL is of wrapping type
    since that can be inserted for code hoisting without introducing
-   undefined overflow, see PR86554.  See PR128884.  */
+   undefined overflow, see PR86554.  See PR128884.  That is only done
+   when INSERT_UNAVAIL is true: the range of the inserted expression is
+   derived from the range of VAL, so the caller must not rely on it
+   unless every such range holds at the statement being visited.  */
 
 static tree
-vn_nary_build_or_lookup_avail (gimple_match_op *res_op, tree val)
+vn_nary_build_or_lookup_avail (gimple_match_op *res_op, tree val,
+			       bool insert_unavail = true)
 {
   tree leader = val;
   if (TREE_CODE (val) == SSA_NAME)
@@ -5808,7 +5812,7 @@ vn_nary_build_or_lookup_avail (gimple_match_op *res_op, tree val)
       res_op->ops[0] = leader;
       return vn_nary_build_or_lookup (res_op);
     }
-  if (TYPE_OVERFLOW_WRAPS (TREE_TYPE (val)))
+  if (insert_unavail && TYPE_OVERFLOW_WRAPS (TREE_TYPE (val)))
     {
       res_op->ops[0] = val;
       return vn_nary_build_or_lookup_1 (res_op, true, false);
@@ -5985,7 +5989,13 @@ visit_nary_op (tree lhs, gassign *stmt)
 	  {
 	    gimple_match_op match_op (gimple_match_cond::UNCOND,
 				      NOP_EXPR, type, narrow_val);
-	    result = vn_nary_build_or_lookup_avail (&match_op, narrow_val);
+	    /* Require an available leader even when NTYPE wraps, as it
+	       does for signed types with -fwrapv.  A conversion of
+	       NARROW_VAL takes its range from NARROW_VAL, which is only
+	       known to hold where NARROW_VAL is computed, and LHS would
+	       be given that range at this statement, see PR129294.  */
+	    result = vn_nary_build_or_lookup_avail (&match_op, narrow_val,
+						    false);
 	    if (result)
 	      /* Do not insert (stmt, result) into the VN tables: result is
 		 derived from narrow_val which is only valid where narrow_val
