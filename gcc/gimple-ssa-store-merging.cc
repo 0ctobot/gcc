@@ -469,9 +469,10 @@ perform_symbolic_merge (gimple *source_stmt1, struct symbolic_number *n1,
       && TREE_CODE (TREE_OPERAND (rhs2, 0)) == SSA_NAME)
     rhs2 = TREE_OPERAND (rhs2, 0);
 
-  /* Sources are different, cancel bswap if they are not memory location with
-     the same base (array, structure, ...).  */
-  if (rhs1 != rhs2)
+  /* A previous merge can use the same load as its insertion point
+     without covering the same bytes.  Only compare markers directly
+     when their origins and ranges also agree.  */
+  if (rhs1 != rhs2 || n1->src != n2->src || n1->range != n2->range)
     {
       uint64_t inc;
       HOST_WIDE_INT start1, start2, start_sub, end_sub, end1, end2, end;
