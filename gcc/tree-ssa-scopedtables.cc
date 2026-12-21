@@ -551,9 +551,21 @@ hashable_expr_equal_p (const struct hashable_expr *expr0,
           return false;
 
         for (i = 0; i < expr0->ops.call.nargs; i++)
-          if (! operand_equal_p (expr0->ops.call.args[i],
-                                 expr1->ops.call.args[i], 0))
-            return false;
+	  {
+	    tree arg0 = expr0->ops.call.args[i];
+	    tree arg1 = expr1->ops.call.args[i];
+
+	    if (!operand_equal_p (arg0, arg1, 0))
+	      return false;
+
+	    /* The precision of a constant can be an implicit operand of an
+	       internal function, such as the number of data bits for
+	       IFN_CRC.  */
+	    if (TREE_CODE (arg0) == INTEGER_CST
+		&& (TYPE_PRECISION (TREE_TYPE (arg0))
+		    != TYPE_PRECISION (TREE_TYPE (arg1))))
+	      return false;
+	  }
 
 	if (stmt_could_throw_p (cfun, expr0->ops.call.fn_from))
 	  {
