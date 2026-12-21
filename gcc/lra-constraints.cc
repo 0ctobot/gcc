@@ -3945,15 +3945,39 @@ process_alt_operands (int only_alternative)
 		  && !curr_alt_match_win[last_conflict_j]
 		  && !HARD_REGISTER_P (operand_reg[last_conflict_j])))
 	    {
-	      curr_alt_win[last_conflict_j] = false;
-	      curr_alt_dont_inherit_ops[curr_alt_dont_inherit_ops_num++]
-		= last_conflict_j;
-	      losers++;
-	      if (lra_dump_file != NULL)
-		fprintf
-		  (lra_dump_file,
-		   "            %d Conflict early clobber reload: losers++\n",
-		   i);
+	      /* An operand that only allows memory has to stay the same
+		 memory, so reload its address.  Reloading its value would
+		 make the insn access a copy in a stack slot.  The insn isn't
+		 processed again for a new address, so do this for each
+		 operand whose address uses the hard register itself.  A pseudo
+		 in this register is assigned another one afterwards, so the
+		 last operand is enough for those.  */
+	      unsigned int end_regno
+		= end_hard_regno (GET_MODE (*curr_id->operand_loc[i]),
+				  clobbered_hard_regno);
+	      for (j = first_conflict_j; j <= last_conflict_j; j++)
+		{
+		  rtx op = *curr_id->operand_loc[j];
+		  bool mem_only_p = (curr_alt_win[j]
+				     && curr_alt[j] == NO_REGS
+				     && MEM_P (op)
+				     && uses_hard_regs_p (op, temp_set));
+		  if (j != last_conflict_j
+		      && !(mem_only_p
+			   && refers_to_regno_p (clobbered_hard_regno,
+						 end_regno, op, NULL)))
+		    continue;
+		  curr_alt_win[j] = false;
+		  if (mem_only_p)
+		    curr_alt_offmemok[j] = true;
+		  curr_alt_dont_inherit_ops[curr_alt_dont_inherit_ops_num++]
+		    = j;
+		  losers++;
+		  if (lra_dump_file != NULL)
+		    fprintf (lra_dump_file,
+			     "            %d Conflict early clobber "
+			     "reload: losers++\n", i);
+		}
 	    }
 	  else
 	    {
