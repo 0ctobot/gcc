@@ -4301,14 +4301,15 @@ record_nonwrapping_iv (class loop *loop, tree base, tree step, gimple *stmt,
 }
 
 /* Determine information about number of iterations a LOOP from the index
-   IDX of a data reference accessed in STMT.  RELIABLE is true if STMT is
-   guaranteed to be executed in every iteration of LOOP.  Callback for
-   for_each_index.  */
+   IDX of a data reference accessed in STMT.  ALWAYS_EXECUTED is true if every
+   iteration of LOOP is known to execute STMT, including the last one, which may
+   leave LOOP at any point.  Callback for for_each_index.  */
 
 struct ilb_data
 {
   class loop *loop;
   gimple *stmt;
+  bool always_executed;
 };
 
 static bool
@@ -4401,7 +4402,15 @@ idx_infer_loop_bounds (tree base, tree *idx, void *dta)
 				 step, data->stmt, loop, true))
 	upper = false;
     }
-  else
+  /* All iterations but the last one get to the access, so their indices are
+     within the array.  The last iteration can compute an index that's one step
+     further and leave LOOP before the access.  Therefore, the index can only be
+     marked as nonwrapping if that step doesn't wrap, or if the last iteration
+     gets to the access as well.  */
+  else if (data->always_executed
+	   || (sign
+	       ? tree_int_cst_lt (next, low)
+	       : tree_int_cst_lt (high, next)))
     record_nonwrapping_chrec (ev);
 
   record_nonwrapping_iv (loop, init, step, data->stmt, low, high, false, upper);
@@ -4409,26 +4418,32 @@ idx_infer_loop_bounds (tree base, tree *idx, void *dta)
 }
 
 /* Determine information about number of iterations a LOOP from the bounds
-   of arrays in the data reference REF accessed in STMT.  RELIABLE is true if
-   STMT is guaranteed to be executed in every iteration of LOOP.*/
+   of arrays in the data reference REF accessed in STMT.  ALWAYS_EXECUTED is
+   true if every iteration of LOOP is known to execute STMT.  */
 
 static void
-infer_loop_bounds_from_ref (class loop *loop, gimple *stmt, tree ref)
+infer_loop_bounds_from_ref (class loop *loop, gimple *stmt, tree ref,
+			    bool always_executed)
 {
   struct ilb_data data;
 
   data.loop = loop;
   data.stmt = stmt;
+  data.always_executed = always_executed;
   for_each_index (&ref, idx_infer_loop_bounds, &data);
 }
 
 /* Determine information about number of iterations of a LOOP from the way
-   arrays are used in STMT.  RELIABLE is true if STMT is guaranteed to be
-   executed in every iteration of LOOP.  */
+   arrays are used in STMT.  ALWAYS_EXECUTED is true if every iteration of LOOP
+   is known to execute STMT.  */
 
 static void
-infer_loop_bounds_from_array (class loop *loop, gimple *stmt)
+infer_loop_bounds_from_array (class loop *loop, gimple *stmt,
+			      bool always_executed)
 {
+  /* STMT only stores its result if it doesn't leave LOOP before that.  */
+  bool always_stores = always_executed && !stmt_can_terminate_bb_p (stmt);
+
   if (auto assign = dyn_cast<gassign *> (stmt))
     {
       tree op0 = gimple_assign_lhs (assign);
@@ -4437,10 +4452,10 @@ infer_loop_bounds_from_array (class loop *loop, gimple *stmt)
       /* For each memory access, analyze its access function
 	 and record a bound on the loop iteration domain.  */
       if (REFERENCE_CLASS_P (op0))
-	infer_loop_bounds_from_ref (loop, assign, op0);
+	infer_loop_bounds_from_ref (loop, assign, op0, always_stores);
 
       if (REFERENCE_CLASS_P (op1))
-	infer_loop_bounds_from_ref (loop, assign, op1);
+	infer_loop_bounds_from_ref (loop, assign, op1, always_executed);
     }
   else if (is_gimple_call (stmt))
     {
@@ -4449,13 +4464,13 @@ infer_loop_bounds_from_array (class loop *loop, gimple *stmt)
 
       lhs = gimple_call_lhs (stmt);
       if (lhs && REFERENCE_CLASS_P (lhs))
-	infer_loop_bounds_from_ref (loop, stmt, lhs);
+	infer_loop_bounds_from_ref (loop, stmt, lhs, always_stores);
 
       for (i = 0; i < n; i++)
 	{
 	  arg = gimple_call_arg (stmt, i);
 	  if (REFERENCE_CLASS_P (arg))
-	    infer_loop_bounds_from_ref (loop, stmt, arg);
+	    infer_loop_bounds_from_ref (loop, stmt, arg, always_executed);
 	}
     }
 }
@@ -4596,11 +4611,17 @@ infer_loop_bounds_from_undefined (class loop *loop, basic_block *bbs)
 	 Reliable guesses come only from array bounds.  */
       reliable = dominated_by_p (CDI_DOMINATORS, loop->latch, bb);
 
+      /* The last iteration may leave the loop before BB, except if BB is the
+	 header.  */
+      bool always_executed = bb == loop->header;
+
       for (bsi = gsi_start_bb (bb); !gsi_end_p (bsi); gsi_next (&bsi))
 	{
 	  gimple *stmt = gsi_stmt (bsi);
 
-	  infer_loop_bounds_from_array (loop, stmt);
+	  infer_loop_bounds_from_array (loop, stmt, always_executed);
+	  if (always_executed && stmt_can_terminate_bb_p (stmt))
+	    always_executed = false;
 
 	  if (reliable)
             {
