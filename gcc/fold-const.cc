@@ -6752,6 +6752,11 @@ extract_muldiv_1 (tree t, tree c, enum tree_code code, tree wide_type)
       break;
 
     case ABS_EXPR:
+      /* If overflow wraps, abs (A * C) isn't abs (A) * C when A * C overflows
+	 into the sign bit, and abs (A / C) isn't abs (A) / C when A is the
+	 minimum value.  */
+      if (TYPE_OVERFLOW_WRAPS (type))
+	break;
       /* If widening the type changes it from signed to unsigned, then we
          must avoid building ABS_EXPR itself as unsigned.  */
       if (TYPE_UNSIGNED (ctype) && !TYPE_UNSIGNED (type))
