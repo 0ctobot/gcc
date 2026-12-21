@@ -427,8 +427,11 @@ adjust_unroll_factor (class loop *inner, struct data_dependence_relation *ddr,
 	    {
 	      /* We have (a,0) with a < N, so this will be transformed into
 	         (0,0) after unrolling by N.  This might potentially be a
-		 problem, if it's not a read-read dependency.  */
-	      if (DR_IS_READ (DDR_A (ddr)) && DR_IS_READ (DDR_B (ddr)))
+		 problem, if it's not a read-read dependency.  The order of
+		 accesses by a single data-ref is kept, so a self dependence
+		 is no problem either.  */
+	      if (DDR_A (ddr) == DDR_B (ddr)
+		  || (DR_IS_READ (DDR_A (ddr)) && DR_IS_READ (DDR_B (ddr))))
 		;
 	      else
 		{
@@ -484,8 +487,10 @@ adjust_unroll_factor (class loop *inner, struct data_dependence_relation *ddr,
 	     (by a+1), because one memory reference will go away.  With
 	     (a,b) and b != 0 that's less clear.  We will increase the
 	     number of streams without lowering the number of mem refs.
-	     So for now only handle the first situation.  */
-	  if (lambda_vector_zerop (dist_v + 1, DDR_NB_LOOPS (ddr) - 1))
+	     So for now only handle the first situation.  A self dependence
+	     removes no reference.  */
+	  if (DDR_A (ddr) != DDR_B (ddr)
+	      && lambda_vector_zerop (dist_v + 1, DDR_NB_LOOPS (ddr) - 1))
 	    {
 	      *profit_unroll = MAX (*profit_unroll, (unsigned)dist + 1);
 	      (*removed)++;
@@ -559,21 +564,15 @@ tree_loop_unroll_and_jam (void)
 	  dra = DDR_A (ddr);
 	  drb = DDR_B (ddr);
 
-	  /* Nothing interesting for the self dependencies, except for WAW if
-	     the access function is not affine or constant because we may end
-	     up reordering writes to the same location.  */
-	  if (dra == drb)
-	    {
-	      if (DR_IS_WRITE (dra)
-		  && !DR_ACCESS_FNS (dra).is_empty ()
-		  && DDR_ARE_DEPENDENT (ddr) == chrec_dont_know)
-		{
-		  unroll_factor = 0;
-		  break;
-		}
-	      else
-		continue;
-	    }
+	  /* Self dependencies of reads are harmless, as are those of writes
+	     to a location invariant in the whole loop nest, since the last
+	     write stays last.  Otherwise jamming can reorder writes to the
+	     same location, so check the distance vectors of a self write like
+	     those of other pairs.  */
+	  if (dra == drb
+	      && (!DR_IS_WRITE (dra)
+		  || !any_access_function_variant_p (dra, outer)))
+	    continue;
 
 	  /* Now check the distance vector, for determining a sensible
 	     outer unroll factor, and for validity of merging the inner
