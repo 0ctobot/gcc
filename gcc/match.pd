@@ -6556,8 +6556,10 @@ DEFINE_INT_AND_FLOAT_ROUND_FN (RINT)
 
 /* Strip inner integral conversions that do not change precision or size, or
    zero-extend while keeping the same size (for bool-to-char).
-   However, keep this conversion if the result is an extended _BitInt,
-   since it may rely on this conversion to extend properly.  */
+   However, keep this conversion if it changes the sign of a type that's
+   narrower than its mode, since this changes the bits above the precision.
+   Also keep it if the result is an extended _BitInt, since it may rely on
+   this conversion to extend properly.  */
 
 (simplify
   (view_convert (convert@0 @1))
@@ -6576,7 +6578,9 @@ DEFINE_INT_AND_FLOAT_ROUND_FN (RINT)
        && (INTEGRAL_TYPE_P (TREE_TYPE (@1)) || POINTER_TYPE_P (TREE_TYPE (@1)))
        && !extended_bitint
        && TYPE_SIZE (TREE_TYPE (@0)) == TYPE_SIZE (TREE_TYPE (@1))
-       && (TYPE_PRECISION (TREE_TYPE (@0)) == TYPE_PRECISION (TREE_TYPE (@1))
+       && ((TYPE_PRECISION (TREE_TYPE (@0)) == TYPE_PRECISION (TREE_TYPE (@1))
+	    && (TYPE_UNSIGNED (TREE_TYPE (@0)) == TYPE_UNSIGNED (TREE_TYPE (@1))
+		|| type_has_mode_precision_p (TREE_TYPE (@0))))
 	   || (TYPE_PRECISION (TREE_TYPE (@0)) > TYPE_PRECISION (TREE_TYPE (@1))
 	       && TYPE_UNSIGNED (TREE_TYPE (@1)))))
    (view_convert @1))))
