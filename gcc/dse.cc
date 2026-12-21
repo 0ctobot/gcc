@@ -2530,6 +2530,9 @@ check_mem_read_rtx (rtx *loc, bb_info_t bb_info, bool used_in_call = false)
 	      && store_info->rhs
 	      && store_info->group_id == -1
 	      && store_info->cse_base == base
+	      /* The base only describes the address, so a store to another
+		 address space can have the same one.  */
+	      && store_info->addrspace == MEM_ADDR_SPACE (mem)
 	      && known_subrange_p (offset, width, store_info->offset,
 				   store_info->width)
 	      && all_positions_needed_p (store_info,
