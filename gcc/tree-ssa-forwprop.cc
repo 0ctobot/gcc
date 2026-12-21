@@ -5621,8 +5621,14 @@ simplify_vector_constructor (gimple_stmt_iterator *gsi)
 
   /* A conversion of the permuted vector converts every element with the
      signedness of ORIG_ELEM_TYPE, which is wrong if the elements were
-     extracted with different signedness.  */
-  if (conv_code != ERROR_MARK && elem_sign_mismatch)
+     extracted with different signedness.  A conversion between integers that
+     doesn't widen them only keeps low bits though, and those don't depend on
+     the signedness.  */
+  if (conv_code != ERROR_MARK
+      && elem_sign_mismatch
+      && (!CONVERT_EXPR_CODE_P (conv_code)
+	  || (TYPE_PRECISION (TREE_TYPE (type))
+	      > TYPE_PRECISION (TREE_TYPE (TREE_TYPE (orig[0]))))))
     return false;
   refnelts = TYPE_VECTOR_SUBPARTS (TREE_TYPE (orig[0])).to_constant ();
   /* We currently do not handle larger destination vectors.  */
