@@ -3129,8 +3129,8 @@ pcom_worker::try_combine_chains ()
 }
 
 /* Prepare initializers for store elimination CHAIN in LOOP.  Returns false
-   if this is impossible because one of these initializers may trap, true
-   otherwise.  */
+   if this is impossible because one of these initializers may trap or because
+   the elimination would introduce a store data race, true otherwise.  */
 
 static bool
 prepare_initializers_chain_store_elim (class loop *loop, chain_p chain)
@@ -3178,11 +3178,23 @@ prepare_initializers_chain_store_elim (class loop *loop, chain_p chain)
   for (i = 0; i < chain->refs.length (); i++)
     bubbles[chain->refs[i]->distance] = true;
 
+  /* The bubbles that were loaded before the loop are stored back after it if
+     the loop iterates fewer times than chain->length.  The loop doesn't store
+     to these elements itself, so this is a store data race unless no other
+     thread can access them.  */
   struct data_reference *dr = get_chain_root (chain)->ref;
+  tree niters = number_of_latch_executions (loop);
+  bool store_data_race = (ref_can_have_store_data_races (DR_REF (dr))
+			  && (TREE_CODE (niters) != INTEGER_CST
+			      || wi::ltu_p (wi::to_wide (niters), n - 1)));
+
   for (i = 0; i < n; i++)
     {
       if (bubbles[i])
 	continue;
+
+      if (store_data_race)
+	return false;
 
       gimple_seq stmts = NULL;
 
