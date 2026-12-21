@@ -507,6 +507,19 @@ vect_analyze_data_ref_dependence (struct data_dependence_relation *ddr,
       if (dist == 0 && dra == drb)
 	continue;
 
+      /* The lanes of a store in the inner loop go through the inner iterations
+	 together.  If a later outer iteration stores to the same location in a
+	 later inner iteration, as for a[i - j], its store thus still comes
+	 last.  */
+      if (dra == drb)
+	{
+	  HOST_WIDE_INT inner_dist
+	    = dist_v[index_in_loop_nest (loop->inner->num,
+					 DDR_LOOP_NEST (ddr))];
+	  if (inner_dist != 0 && (inner_dist > 0) == (dist > 0))
+	    continue;
+	}
+
       if (dist == 0)
 	{
 	  if (dump_enabled_p ())
