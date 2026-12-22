@@ -1958,14 +1958,32 @@ vect_use_strided_gather_scatters_p (stmt_vec_info stmt_info, tree vectype,
 				    unsigned int group_size,
 				    bool single_element_p)
 {
-  if (!vect_check_gather_scatter (stmt_info, vectype,
-				  loop_vinfo, gs_info, elsvals)
-      || gs_info->ifn == IFN_LAST)
-    {
-      if (!vect_truncate_gather_scatter_offset (stmt_info, vectype, loop_vinfo,
-						masked_p, gs_info, elsvals))
-	return false;
-    }
+  data_reference *dr = STMT_VINFO_DATA_REF (stmt_info);
+  internal_fn strided_ifn = (DR_IS_READ (dr)
+			     ? IFN_MASK_LEN_STRIDED_LOAD
+			     : IFN_MASK_LEN_STRIDED_STORE);
+  bool ok_p = (vect_check_gather_scatter (stmt_info, vectype,
+					  loop_vinfo, gs_info, elsvals)
+	       && gs_info->ifn != IFN_LAST);
+
+  /* The offset type found so far can hold the scalar offset, but
+     vect_get_strided_load_store_ops uses it for { 0, X, X*2, ... } with
+     X = DR_STEP / SCALE, unless the target has an instruction that takes
+     the step itself.  If X might be negative, an unsigned type has to be as
+     wide as an address, since the offsets get extended to that width.  */
+  if (ok_p
+      && TYPE_UNSIGNED (gs_info->offset_vectype)
+      && (element_precision (gs_info->offset_vectype)
+	  < GET_MODE_PRECISION (Pmode))
+      && !tree_expr_nonnegative_p (DR_STEP (dr))
+      && !direct_internal_fn_supported_p (strided_ifn, vectype,
+					  OPTIMIZE_FOR_SPEED))
+    ok_p = false;
+
+  if (!ok_p
+      && !vect_truncate_gather_scatter_offset (stmt_info, vectype, loop_vinfo,
+					       masked_p, gs_info, elsvals))
+    return false;
 
   if (!single_element_p
       && !targetm.vectorize.prefer_gather_scatter (TYPE_MODE (vectype),
