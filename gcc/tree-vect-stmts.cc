@@ -15396,7 +15396,7 @@ vect_get_vector_types_for_stmt (vec_info *vinfo, stmt_vec_info stmt_info,
 				       scalar_type);
 
       if (data_reference *dr = STMT_VINFO_DATA_REF (stmt_info))
-	scalar_type = TREE_TYPE (DR_REF (dr));
+	scalar_type = ref_type_with_addr_space (DR_REF (dr));
       else
 	scalar_type = TREE_TYPE (gimple_get_lhs (stmt));
 

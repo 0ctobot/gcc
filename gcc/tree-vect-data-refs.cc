@@ -3645,21 +3645,6 @@ vect_analyze_data_ref_access (vec_info *vinfo, dr_vec_info *dr_info)
   return vect_analyze_group_access (vinfo, dr_info);
 }
 
-/* Return the address space that DR accesses.  This is what expansion goes by
-   and it can't be read from DR_BASE_ADDRESS, which looks through integer casts
-   of the pointer used for the access.  */
-
-static addr_space_t
-vect_dr_addr_space (data_reference_p dr)
-{
-  tree base = DR_REF (dr);
-  while (handled_component_p (base))
-    base = TREE_OPERAND (base, 0);
-  if (TREE_CODE (base) == MEM_REF || TREE_CODE (base) == TARGET_MEM_REF)
-    return TYPE_ADDR_SPACE (TREE_TYPE (TREE_TYPE (TREE_OPERAND (base, 0))));
-  return TYPE_ADDR_SPACE (TREE_TYPE (base));
-}
-
 /* Compare two data-references DRA and DRB to group them into chunks
    suitable for grouping.  */
 
@@ -3693,8 +3678,8 @@ dr_group_sort_cmp (const void *dra_, const void *drb_)
 
   /* Keep accesses in the same address space next to each other, since an
      access in another one can't be part of their group.  */
-  addr_space_t asa = vect_dr_addr_space (dra);
-  addr_space_t asb = vect_dr_addr_space (drb);
+  addr_space_t asa = ref_addr_space (DR_REF (dra));
+  addr_space_t asb = ref_addr_space (DR_REF (drb));
   if (asa != asb)
     return asa < asb ? -1 : 1;
 
@@ -3863,7 +3848,7 @@ vect_analyze_data_ref_accesses (vec_info *vinfo,
 	      || data_ref_compare_tree (DR_BASE_ADDRESS (dra),
 					DR_BASE_ADDRESS (drb)) != 0
 	      || data_ref_compare_tree (DR_OFFSET (dra), DR_OFFSET (drb)) != 0
-	      || vect_dr_addr_space (dra) != vect_dr_addr_space (drb)
+	      || ref_addr_space (DR_REF (dra)) != ref_addr_space (DR_REF (drb))
 	      || !can_group_stmts_p (stmtinfo_a, stmtinfo_b, true))
 	    break;
 
@@ -5294,7 +5279,7 @@ vect_check_gather_scatter (stmt_vec_info stmt_info, tree vectype,
 
   /* Neither the internal functions and built-in functions nor the scalar
      accesses that emulate them know about address spaces.  */
-  if (!ADDR_SPACE_GENERIC_P (vect_dr_addr_space (dr)))
+  if (!ADDR_SPACE_GENERIC_P (ref_addr_space (DR_REF (dr))))
     return false;
 
   /* We need to be able to form an address to the base which for example
@@ -5900,7 +5885,7 @@ vect_analyze_data_refs (vec_info *vinfo, bool *fatal)
 	}
 
       /* Set vectype for STMT.  */
-      scalar_type = TREE_TYPE (DR_REF (dr));
+      scalar_type = ref_type_with_addr_space (DR_REF (dr));
       tree vectype = get_vectype_for_scalar_type (vinfo, scalar_type);
       if (!vectype)
         {
@@ -6149,19 +6134,20 @@ vect_create_addr_base_for_vector_ref (vec_info *vinfo, stmt_vec_info stmt_info,
 				 base_offset, offset);
     }
 
+  vect_ptr_type = build_pointer_type (ref_type_with_addr_space (DR_REF (dr)));
+
   /* base + base_offset */
   if (loop_vinfo)
     addr_base = fold_build_pointer_plus (data_ref_base, base_offset);
   else
     addr_base = build1 (ADDR_EXPR,
-			build_pointer_type (TREE_TYPE (DR_REF (dr))),
+			vect_ptr_type,
 			/* Strip zero offset components since we don't need
 			   them and they can confuse late diagnostics if
 			   we CSE them wrongly.  See PR106904 for example.  */
 			unshare_expr (strip_zero_offset_components
 								(DR_REF (dr))));
 
-  vect_ptr_type = build_pointer_type (TREE_TYPE (DR_REF (dr)));
   dest = vect_get_new_vect_var (vect_ptr_type, vect_pointer_var, base_name);
 
   /* Keep vectorizer-added offsets separate from the original scalar access

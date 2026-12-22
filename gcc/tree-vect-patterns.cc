@@ -6566,19 +6566,24 @@ vect_recog_mask_conversion_pattern (vec_info *vinfo,
 
       bool store_p = internal_store_fn_p (ifn);
       bool load_p = internal_store_fn_p (ifn);
+      tree scalar_type;
       if (store_p)
 	{
 	  int rhs_index = internal_fn_stored_value_index (ifn);
-	  tree rhs = gimple_call_arg (last_stmt, rhs_index);
-	  vectype1 = get_vectype_for_scalar_type (vinfo, TREE_TYPE (rhs));
+	  scalar_type = TREE_TYPE (gimple_call_arg (last_stmt, rhs_index));
 	}
       else
 	{
 	  lhs = gimple_call_lhs (last_stmt);
 	  if (!lhs)
 	    return NULL;
-	  vectype1 = get_vectype_for_scalar_type (vinfo, TREE_TYPE (lhs));
+	  scalar_type = TREE_TYPE (lhs);
 	}
+
+      /* The value doesn't have the address space of the access.  */
+      if (data_reference *dr = STMT_VINFO_DATA_REF (stmt_vinfo))
+	scalar_type = ref_type_with_addr_space (DR_REF (dr));
+      vectype1 = get_vectype_for_scalar_type (vinfo, scalar_type);
 
       if (!vectype1)
 	return NULL;
