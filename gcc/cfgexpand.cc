@@ -964,7 +964,8 @@ add_scope_conflicts_1 (vars_ssa_cache &cache, basic_block bb, bitmap work, bool 
 	  if (!VAR_P (lhs))
 	    continue;
 	  unsigned indx = decl_stack_index (lhs);
-	  if (indx != INVALID_STACK_INDEX)
+	  /* See mark_nonfinal_clobbers.  */
+	  if (indx != INVALID_STACK_INDEX && !gimple_plf (stmt, GF_PLF_1))
 	    bitmap_clear_bit (work, indx);
 	}
       else
@@ -1015,6 +1016,101 @@ add_scope_conflicts_1 (vars_ssa_cache &cache, basic_block bb, bitmap work, bool 
     }
 }
 
+/* Set GF_PLF_1 on the clobbers that don't end the life of their stack variable
+   and clear it on all others.  RPO has the N_BBS blocks of the function in
+   reverse post order.  The bitmaps in the aux fields of the blocks are empty on
+   entry and on return.
+
+   A pass that duplicates a scope, as loop unrolling does, can leave a later
+   copy that doesn't mention the scope's variables.  Once their addresses are in
+   memory, storing the same addresses again is redundant and comparing them with
+   the stored ones folds.  All that's left of the copy then uses the variables
+   through pointers that it loads, but the clobbers at the end of the copy are
+   still there.  Without duplication, a path that leaves a scope only gets back
+   to the end of that scope through a back edge.  A clobber from which another
+   clobber of the same variable can be reached without a back edge therefore
+   means that there can be such a copy between the two, and the variable has to
+   stay alive.
+
+   This misses a copy without a clobber.  A copy has none if it never gets to
+   the end of the scope, e.g., because it ends in a call that doesn't return, or
+   if it leaves the scope through a computed goto.  The vectorizer and loop
+   distribution also drop the clobbers from the loops that they rewrite.  This
+   misses a copy that only gets to the end of the scope through a back edge,
+   too, as in a loop that starts with the end of the scope after its header was
+   copied, and it can miss one that's entered in the middle of an irreducible
+   region, where it depends on the order of the blocks which edges count as back
+   edges.  All of these are only wrong if the copy doesn't store the addresses
+   itself, since store_starts_lifetime_p keeps such a store.  */
+
+static void
+mark_nonfinal_clobbers (const int *rpo, int n_bbs)
+{
+  /* The number of clobbers of each variable that the walk hasn't seen yet, and
+     the variables for which that's not zero.  All others are dropped from the
+     bitmaps of the blocks, which keeps these small in functions with many
+     scopes.  */
+  auto_vec<unsigned> clobbers_left;
+  clobbers_left.safe_grow_cleared (stack_vars_num);
+  auto_bitmap pending;
+
+  /* Count the clobbers first.  Then compute which variables have a clobber
+     further on, for which one walk is enough: the destination of a back edge is
+     visited after its source, so its bitmap is still empty at that point.  */
+  for (int pass = 0; pass < 2; pass++)
+    for (int i = n_bbs - 1; i >= 0; i--)
+      {
+	basic_block bb = BASIC_BLOCK_FOR_FN (cfun, rpo[i]);
+	bitmap later = (bitmap) bb->aux;
+
+	/* A landing pad can have the clobbers of several scopes that follow
+	   each other, since clobbers are moved out of the landing pads of the
+	   inner scopes.  A call in the second scope that throws is then on a
+	   path from the end of the first scope to another clobber of the first
+	   scope's variables.  Ignore the exceptions of statements that can also
+	   complete normally for that reason, although this misses a copy whose
+	   only clobbers are in a landing pad.  */
+	edge e, fallthru = find_fallthru_edge (bb->succs);
+	edge_iterator ei;
+	FOR_EACH_EDGE (e, ei, bb->succs)
+	  if (!(e->flags & EDGE_EH) || !fallthru)
+	    bitmap_ior_into (later, (bitmap) e->dest->aux);
+
+	for (gimple_stmt_iterator gsi = gsi_last_bb (bb); !gsi_end_p (gsi);
+	     gsi_prev (&gsi))
+	  {
+	    gimple *stmt = gsi_stmt (gsi);
+	    if (!gimple_clobber_p (stmt))
+	      continue;
+	    tree var = gimple_assign_lhs (stmt);
+	    unsigned indx = decl_stack_index (var);
+	    if (indx == INVALID_STACK_INDEX)
+	      continue;
+	    if (pass == 0)
+	      {
+		gimple_set_plf (stmt, GF_PLF_1, false);
+		/* A variable whose address isn't taken is mentioned wherever it
+		   is used.  */
+		if (TREE_ADDRESSABLE (var))
+		  {
+		    clobbers_left[indx]++;
+		    bitmap_set_bit (pending, indx);
+		  }
+		continue;
+	      }
+	    if (!clobbers_left[indx])
+	      continue;
+	    gimple_set_plf (stmt, GF_PLF_1, !bitmap_set_bit (later, indx));
+	    if (--clobbers_left[indx] == 0)
+	      bitmap_clear_bit (pending, indx);
+	  }
+	bitmap_and_into (later, pending);
+      }
+
+  for (int i = 0; i < n_bbs; i++)
+    bitmap_clear ((bitmap) BASIC_BLOCK_FOR_FN (cfun, rpo[i])->aux);
+}
+
 /* Generate stack partition conflicts between all partitions that are
    simultaneously live.  */
 
@@ -1049,6 +1145,7 @@ add_scope_conflicts (void)
 
   rpo = XNEWVEC (int, last_basic_block_for_fn (cfun));
   n_bbs = pre_and_rev_post_order_compute (NULL, rpo, false);
+  mark_nonfinal_clobbers (rpo, n_bbs);
 
   changed = true;
   while (changed)
