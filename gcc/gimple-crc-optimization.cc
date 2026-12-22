@@ -98,6 +98,11 @@ class crc_optimization {
   static bool loop_contains_two_conditional_bb (basic_block *loop_bbs,
 						unsigned loop_num_nodes);
 
+  /* Returns true if a statement of the loop has an effect besides the value
+     that it computes, so that it has to run in every iteration.  */
+  static bool loop_has_side_effects (basic_block *loop_bbs,
+				     unsigned loop_num_nodes);
+
   /* Checks the FUNC_LOOP loop's iteration number.
      The loop for CRC calculation may do 8, 16, 24, 32, 64 iterations.  */
   bool satisfies_crc_loop_iteration_count (class loop *func_loop);
@@ -890,6 +895,25 @@ crc_optimization::loop_contains_two_conditional_bb (basic_block *loop_bbs,
   return conditional_bb_count == 2;
 }
 
+/* Returns true if a statement of the loop has an effect besides the value that
+   it computes, so that it has to run in every iteration.  The loop is left
+   after its first iteration once it's replaced.  The symbolic execution doesn't
+   notice such statements when they read volatile memory or follow the loop's
+   exit test.  */
+
+bool
+crc_optimization::loop_has_side_effects (basic_block *loop_bbs,
+					 unsigned loop_num_nodes)
+{
+  for (unsigned i = 0; i < loop_num_nodes; i++)
+    for (gimple_stmt_iterator bsi = gsi_start_nondebug_bb (loop_bbs[i]);
+	 !gsi_end_p (bsi); gsi_next_nondebug (&bsi))
+      if (gimple_vdef (gsi_stmt (bsi))
+	  || gimple_has_side_effects (gsi_stmt (bsi)))
+	return true;
+  return false;
+}
+
 /* Checks the FUNC_LOOP loop's iteration number.
    The loop for CRC calculation may do 8, 16, 24, 32, 64 iterations.  */
 
@@ -982,8 +1006,13 @@ crc_optimization::loop_may_calculate_crc (class loop *loop)
 	      if (xor_calculates_crc (cfun, stmt))
 		{
 		  dump_crc_information ();
+		  bool side_effects
+		    = loop_has_side_effects (loop_bbs, m_crc_loop->num_nodes);
+		  if (side_effects && dump_file && (dump_flags & TDF_DETAILS))
+		    fprintf (dump_file,
+			     "The loop has a statement with side effects.\n");
 		  free (loop_bbs);
-		  return true;
+		  return !side_effects;
 		}
 
 	      if (++checked_xor_count == 2)
