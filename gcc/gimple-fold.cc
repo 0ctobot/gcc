@@ -5075,7 +5075,11 @@ clear_padding_type (clear_padding_struct *buf, tree type,
 	  gimple_set_location (g, buf->loc);
 	  gsi_insert_before (buf->gsi, g, GSI_SAME_STMT);
 	  buf->sz = fldsz;
-	  buf->align = TYPE_ALIGN (elttype);
+	  /* In a packed structure, the array can be less aligned than the type
+	     of its elements.  */
+	  buf->align = MIN (TYPE_ALIGN (elttype), prev_align);
+	  if (off)
+	    buf->align = MIN (buf->align, least_bit_hwi (off) * BITS_PER_UNIT);
 	  buf->off = 0;
 	  buf->size = 0;
 	  clear_padding_emit_loop (buf, elttype, end, for_auto_init,
