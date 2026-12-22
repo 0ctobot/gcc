@@ -1081,6 +1081,9 @@ get_range_strlen_phi (tree src, gphi *phi,
 
   --*pssa_def_max;
 
+  /* True if nothing is known about the length of one of the arguments.  */
+  bool unknown = false;
+
   /* Iterate over the PHI arguments and determine the minimum and maximum
      length/size of each and incorporate them into the overall result.  */
   for (unsigned i = 0; i != gimple_phi_num_args (phi); ++i)
@@ -1093,6 +1096,7 @@ get_range_strlen_phi (tree src, gphi *phi,
       if (!get_range_strlen_dynamic (arg, phi, &argdata, visited, ptr_qry,
 				     pssa_def_max))
 	{
+	  unknown = true;
 	  pdata->maxlen = build_all_ones_cst (size_type_node);
 	  continue;
 	}
@@ -1108,6 +1112,11 @@ get_range_strlen_phi (tree src, gphi *phi,
 		  || integer_all_onesp (argdata.maxbound))
 	      && integer_all_onesp (argdata.maxlen)))
 	{
+	  /* A PHI that has been visited before leaves ARGDATA unset.  Its
+	     arguments are taken into account where it was visited first.  */
+	  if (argdata.maxlen)
+	    unknown = true;
+
 	  /* Set the upper bound of the length to unbounded.  */
 	  pdata->maxlen = build_all_ones_cst (size_type_node);
 	  continue;
@@ -1133,6 +1142,17 @@ get_range_strlen_phi (tree src, gphi *phi,
 	      && !integer_all_onesp (argdata.maxbound)))
 	pdata->maxbound = argdata.maxbound;
     }
+
+  /* A string of unknown length can be empty, in which case MINLEN isn't the
+     true lower bound but only the length of the shortest known string.  The
+     callers can tell this from MAXLEN being unbounded and MAXBOUND being
+     known.  Ensure that MAXBOUND is set, since strings that have only a known
+     minimum length leave it unset.  */
+  if (unknown
+      && pdata->minlen
+      && !integer_zerop (pdata->minlen)
+      && (!pdata->maxbound || integer_all_onesp (pdata->maxbound)))
+    pdata->maxbound = pdata->minlen;
 
   return true;
 }
@@ -1225,8 +1245,12 @@ get_range_strlen_dynamic (tree src, gimple *stmt,
 	}
 
       /* Return success regardless of the result and handle *PDATA
-	 in the caller.  */
-      get_range_strlen (src, pdata, 1);
+	 in the caller.  If MINLEN isn't the true lower bound, ensure that
+	 MAXBOUND is set, since the caller can't tell otherwise.  */
+      if (!get_range_strlen (src, pdata, 1)
+	  && !integer_zerop (pdata->minlen)
+	  && !pdata->maxbound)
+	pdata->maxbound = pdata->minlen;
       return true;
     }
 
