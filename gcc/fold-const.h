@@ -33,6 +33,7 @@ extern bool folding_cxx_constexpr;
 
 /* Convert between trees and native memory representation.  */
 extern int native_encode_expr (const_tree, unsigned char *, int, int off = -1);
+extern tree flexible_array_data_end (const_tree);
 extern int native_encode_initializer (tree, unsigned char *, int,
 				      int off = -1, unsigned char * = nullptr);
 extern int native_encode_wide_int (tree, const wide_int_ref &,

@@ -10383,6 +10383,14 @@ fold_nonarray_ctor_reference (tree type, tree ctor,
 	     the size of the initializer provided for it.  */
 	  field_size = TYPE_SIZE (TREE_TYPE (cval));
 	}
+      else if (tree data_end = flexible_array_data_end (cval))
+	{
+	  /* The data of a flexible array member inside this field can go past
+	     the size of the field.  */
+	  data_end = bit_from_pos (data_end, bitsize_zero_node);
+	  if (tree_int_cst_lt (field_size, data_end))
+	    field_size = data_end;
+	}
 
       /* Variable sized objects in static constructors makes no sense,
 	 but field_size can be NULL for flexible array members.  */

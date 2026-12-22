@@ -8071,6 +8071,41 @@ find_bitfield_repr_type (int fieldsize, int len)
   return NULL_TREE;
 }
 
+/* If INIT, the initializer of a member, holds data for a flexible array member
+   at its end, return the number of bytes from the start of the member to the
+   end of the data.  The data isn't part of the size of the member.  Return
+   NULL_TREE if there's no such data.  */
+
+tree
+flexible_array_data_end (const_tree init)
+{
+  tree end = size_zero_node;
+  while (true)
+    {
+      while (CONVERT_EXPR_P (init) || TREE_CODE (init) == VIEW_CONVERT_EXPR)
+	init = TREE_OPERAND (init, 0);
+      if (TREE_CODE (init) != CONSTRUCTOR
+	  || !RECORD_OR_UNION_TYPE_P (TREE_TYPE (init))
+	  || !TYPE_INCLUDES_FLEXARRAY (TREE_TYPE (init))
+	  || CONSTRUCTOR_NELTS (init) == 0)
+	return NULL_TREE;
+
+      const constructor_elt &last = CONSTRUCTOR_ELTS (init)->last ();
+      tree type = TREE_TYPE (last.index);
+      init = last.value;
+      end = size_binop (PLUS_EXPR, end, byte_position (last.index));
+      if (TREE_CODE (type) != ARRAY_TYPE)
+	continue;
+      if (COMPLETE_TYPE_P (type))
+	return NULL_TREE;
+
+      tree size = TYPE_SIZE_UNIT (TREE_TYPE (init));
+      if (TREE_CODE (init) == STRING_CST)
+	size = size_int (TREE_STRING_LENGTH (init));
+      return size ? size_binop (PLUS_EXPR, end, size) : NULL_TREE;
+    }
+}
+
 /* Similar to native_encode_expr, but also handle CONSTRUCTORs, VCEs,
    NON_LVALUE_EXPRs and nops.  If MASK is non-NULL (then PTR has
    to be non-NULL and OFF zero), then in addition to filling the
@@ -8417,6 +8452,18 @@ native_encode_initializer (tree init, unsigned char *ptr, int len,
 		      || !tree_fits_shwi_p (DECL_SIZE_UNIT (field)))
 		    return 0;
 		  fieldsize = tree_to_shwi (DECL_SIZE_UNIT (field));
+		  tree end = val ? flexible_array_data_end (val) : NULL_TREE;
+		  if (end)
+		    {
+		      if (wi::to_offset (end) + pos <= off)
+			continue;
+		      /* The data can go past the size of the field, but a read
+			 inside the size works like any other.  */
+		      if (mask
+			  || off == -1
+			  || (HOST_WIDE_INT) off + len > pos + fieldsize)
+			return 0;
+		    }
 		}
 	      if (fieldsize == 0)
 		continue;
