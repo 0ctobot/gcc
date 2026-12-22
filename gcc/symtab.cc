@@ -1726,23 +1726,23 @@ symtab_node::ultimate_alias_target_1 (enum availability *availability,
 	node = node->get_alias_target ();
       else
 	{
-	  if (!availability || (!transparent_p && node->analyzed))
-	    ;
-	  else if (node->analyzed && !node->transparent_alias)
-	    *availability = node->get_availability (ref);
-	  else
+	  if (availability && (transparent_p || !node->analyzed))
 	    *availability = AVAIL_NOT_AVAILABLE;
-	  /* A transparent alias takes its availability from the end of the
-	     chain alone, which skips over the links on the way there.  */
+	  /* The transparent aliases at the start of the chain were skipped when
+	     looking for the availability, but a noipa on one of them counts,
+	     too.  */
 	  if (availability
 	      && transparent_alias
 	      && *availability > AVAIL_INTERPOSABLE
-	      && (noipa_on_alias_chain_p () || ifunc_on_alias_chain_p ()))
+	      && noipa_on_alias_chain_p ())
 	    *availability = AVAIL_INTERPOSABLE;
 	  return node;
 	}
+      /* A transparent alias has the availability of the first symbol on the
+	 chain that isn't a transparent alias.  When that symbol is an ordinary
+	 alias, its own availability prevails over that of its target.  */
       if (node && availability && transparent_p
-	  && node->transparent_alias)
+	  && !node->transparent_alias)
 	{
 	  *availability = node->get_availability (ref);
 	  transparent_p = false;
