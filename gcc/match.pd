@@ -2808,7 +2808,28 @@ DEFINE_INT_AND_FLOAT_ROUND_FN (RINT)
  (mult:c (convert1? (negate @0)) (convert2? negate_expr_p@1))
   (if (tree_nop_conversion_p (type, TREE_TYPE (@0))
        && tree_nop_conversion_p (type, TREE_TYPE (@1)))
-   (mult (convert @0) (convert (negate @1)))))
+   (with
+    {
+      /* If one of the negations wraps, its operand can be the lowest number.
+	 The original can multiply that by 1, but A * B multiplies it by -1
+	 then, which overflows in a signed type.  Use the type of the negation
+	 instead, unless the other factor is a constant.  A multiplication by 1
+	 has been folded already.  */
+      tree t1 = type;
+      if (ANY_INTEGRAL_TYPE_P (type)
+	  && !TYPE_OVERFLOW_WRAPS (type)
+	  && TREE_CODE (@1) != INTEGER_CST)
+	{
+	  if (TYPE_OVERFLOW_WRAPS (TREE_TYPE (@0)))
+	    t1 = TREE_TYPE (@0);
+	  else if (TYPE_OVERFLOW_WRAPS (TREE_TYPE (@1)))
+	    t1 = TREE_TYPE (@1);
+	}
+    }
+    /* That type would hide an overflow of the original.  */
+    (if (t1 == type
+	 || (!TYPE_OVERFLOW_SANITIZED (type) && !TYPE_OVERFLOW_TRAPS (type)))
+     (convert (mult (convert:t1 @0) (convert:t1 (negate @1))))))))
 
 /* -(A + B) -> (-B) - A.  */
 (simplify
