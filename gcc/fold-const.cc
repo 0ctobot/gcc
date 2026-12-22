@@ -6774,10 +6774,11 @@ extract_muldiv_1 (tree t, tree c, enum tree_code code, tree wide_type)
         break;
       /* FALLTHROUGH */
     case NEGATE_EXPR:
-      /* For division and modulus, type can't be unsigned, as e.g.
+      /* For division and modulus, overflow must not wrap, as e.g.
 	 (-(x / 2U)) / 2U isn't equal to -((x / 2U) / 2U) for x >= 2.
-	 For signed types, even with wrapping overflow, this is fine.  */
-      if (code != MULT_EXPR && TYPE_UNSIGNED (type))
+	 For signed types, -A is A if A is the minimum value, so (-A) / 2
+	 isn't equal to -(A / 2) then.  */
+      if (code != MULT_EXPR && TYPE_OVERFLOW_WRAPS (type))
 	break;
       if ((t1 = extract_muldiv (op0, c, code, wide_type)) != 0)
 	return fold_build1 (tcode, ctype, fold_convert (ctype, t1));
@@ -6857,9 +6858,14 @@ extract_muldiv_1 (tree t, tree c, enum tree_code code, tree wide_type)
 	  && TYPE_OVERFLOW_WRAPS (ctype)
 	  && (code == MULT_EXPR
 	      /* If not multiplication, we can only do this if both operands
-		 are divisible by c.  */
-	      || (multiple_of_p (ctype, op0, c)
-	          && multiple_of_p (ctype, op1, c))))
+		 are divisible by c.  Wrapping changes the value by 2 to the
+		 power of its precision, which changes the quotient, and also
+		 the remainder unless c is a power of two.  */
+	      || ((code == TRUNC_MOD_EXPR || code == CEIL_MOD_EXPR
+		   || code == FLOOR_MOD_EXPR || code == ROUND_MOD_EXPR)
+		  && integer_pow2p (c)
+		  && multiple_of_p (ctype, op0, c)
+		  && multiple_of_p (ctype, op1, c))))
 	{
 	  return fold_build2 (tcode, ctype, fold_convert (ctype, t1),
 			      fold_convert (ctype, t2));
