@@ -8302,7 +8302,7 @@ native_encode_initializer (tree init, unsigned char *ptr, int len,
 			{
 			  p = ptr;
 			  no = off - curpos;
-			  l = len;
+			  l = MIN (len, RAW_DATA_LENGTH (val) - no);
 			}
 		      if (p)
 			memcpy (p, RAW_DATA_POINTER (val) + no, l);
