@@ -2737,7 +2737,9 @@ convert_lvalue_to_rvalue (location_t loc, struct c_expr exp,
 	      && !INTEGRAL_TYPE_P (TREE_TYPE (init))
 	      && integer_zerop (init))
 	    force_non_npc = true;
-	  exp.value = init;
+	  /* The gimplifier can change the initializer of an automatic variable,
+	     so don't share INIT with the constexpr object.  */
+	  exp.value = unshare_expr (init);
 	}
     }
   if (really_atomic_lvalue (exp.value))
