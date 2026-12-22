@@ -987,15 +987,25 @@ maybe_duplicate_ssa_info_at_copy (tree dest, tree src)
 {
   /* While points-to info is flow-insensitive we have to avoid copying
      info from not executed regions invoking UB to dominating defs.  */
-  if (gimple_bb (SSA_NAME_DEF_STMT (src))
-      != gimple_bb (SSA_NAME_DEF_STMT (dest)))
+  gimple *def_stmt = SSA_NAME_DEF_STMT (src);
+  basic_block bb = gimple_bb (def_stmt);
+  if (!bb || bb != gimple_bb (SSA_NAME_DEF_STMT (dest)))
     return;
 
-  if (SSA_NAME_RANGE_INFO (dest) && !SSA_NAME_RANGE_INFO (src))
-    {
-      duplicate_ssa_name_range_info (src, dest);
-      duplicate_ssa_name_pt_solution (src, dest);
-    }
+  if (!SSA_NAME_RANGE_INFO (dest) || SSA_NAME_RANGE_INFO (src))
+    return;
+
+  /* The rest of a block isn't executed either if, for example, a call doesn't
+     return.  Give up in a large block instead of walking through all of it.  */
+  unsigned int limit = 100;
+  for (gimple_stmt_iterator gsi = gsi_for_stmt (SSA_NAME_DEF_STMT (dest));
+       !gsi_end_p (gsi) && gsi_stmt (gsi) != def_stmt;
+       gsi_prev_nondebug (&gsi))
+    if (stmt_can_terminate_bb_p (gsi_stmt (gsi)) || --limit == 0)
+      return;
+
+  duplicate_ssa_name_range_info (src, dest);
+  duplicate_ssa_name_pt_solution (src, dest);
 }
 
 
