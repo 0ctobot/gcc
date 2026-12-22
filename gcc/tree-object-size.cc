@@ -605,10 +605,15 @@ inner_at_offset (tree container, tree inner, tree offset)
 }
 
 /* For the input MEMREF of type MEMREF_TYPE, look for the presence of a field
-   of BASE_TYPE at OFFSET and return an adjusted WHOLESIZE if found.  */
+   of BASE_TYPE at OFFSET and return an adjusted WHOLESIZE if found.  SIZE is
+   what's left from the base of MEMREF, so what's left from the start of
+   MEMREF_TYPE is OFFSET more than that.  WHOLESIZE has to cover it, but may do
+   so already when the object that the base points into is known.  Making
+   WHOLESIZE larger than both would put the address of MEMREF past the start of
+   its object, where an offset to before the object looks valid.  */
 
 static tree
-get_wholesize_for_memref (tree memref, tree wholesize)
+get_wholesize_for_memref (tree memref, tree size, tree wholesize)
 {
   tree base = TREE_OPERAND (memref, 0);
   tree offset = fold_convert (sizetype, TREE_OPERAND (memref, 1));
@@ -635,7 +640,8 @@ get_wholesize_for_memref (tree memref, tree wholesize)
   offset = fold_build1 (NEGATE_EXPR, sizetype, offset);
 
   if (inner_at_offset (memref_type, base_type, offset))
-    wholesize = size_binop (PLUS_EXPR, wholesize, offset);
+    wholesize = size_binop (MAX_EXPR, wholesize,
+			    size_binop (PLUS_EXPR, size, offset));
 
   if (dump_file && (dump_flags & TDF_DETAILS))
     {
@@ -1324,7 +1330,7 @@ addr_object_size (struct object_size_info *osi, const_tree ptr,
 				       &wholesize);
 	  if (size_unknown_p (wholesize, object_size_type))
 	    wholesize = sz;
-	  wholesize = get_wholesize_for_memref (pt_var, wholesize);
+	  wholesize = get_wholesize_for_memref (pt_var, sz, wholesize);
 	}
       else
 	{
@@ -1336,7 +1342,7 @@ addr_object_size (struct object_size_info *osi, const_tree ptr,
 	    {
 	      sz = object_sizes_get (osi, SSA_NAME_VERSION (var));
 	      wholesize = object_sizes_get (osi, SSA_NAME_VERSION (var), true);
-	      wholesize = get_wholesize_for_memref (pt_var, wholesize);
+	      wholesize = get_wholesize_for_memref (pt_var, sz, wholesize);
 	    }
 	  else
 	    sz = wholesize = size_unknown (object_size_type);
