@@ -5648,6 +5648,11 @@ output_constant (tree exp, unsigned HOST_WIDE_INT size, unsigned int align,
   code = TREE_CODE (TREE_TYPE (exp));
   thissize = int_size_in_bytes (TREE_TYPE (exp));
 
+  /* The storage order doesn't apply to pointers and vectors, as in
+     reverse_storage_order_for_component_p ().  */
+  if (POINTER_TYPE_P (TREE_TYPE (exp)) || VECTOR_TYPE_P (TREE_TYPE (exp)))
+    reverse = false;
+
   /* Allow a constructor with no elements for any data type.
      This means to fill the space with zeros.  */
   if (TREE_CODE (exp) == CONSTRUCTOR
