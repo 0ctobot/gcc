@@ -360,6 +360,13 @@ varpool_node::ctor_useable_for_folding_p (void)
   if (TREE_THIS_VOLATILE (decl))
     return false;
 
+  /* Function bodies are folded before the unit's aliases are resolved, and a
+     weakref can name a variable that another unit defines.  The value of such
+     an alias isn't known.  That it has no initializer of its own doesn't mean
+     that it's zero.  */
+  if (real_node->alias)
+    return false;
+
   /* Avoid attempts to load constructors that was not streamed.  */
   if (in_lto_p && DECL_INITIAL (real_node->decl) == error_mark_node
       && real_node->body_removed)
