@@ -753,8 +753,8 @@ forward_propagate_addr_expr_1 (tree name, tree def_rhs,
 	  if (TREE_CODE (*def_rhs_basep) == MEM_REF)
 	    {
 	      new_base = TREE_OPERAND (*def_rhs_basep, 0);
-	      new_offset = fold_convert (TREE_TYPE (TREE_OPERAND (lhs, 1)),
-					 TREE_OPERAND (*def_rhs_basep, 1));
+	      new_offset = wide_int_to_tree (TREE_TYPE (TREE_OPERAND (lhs, 1)),
+					     mem_ref_offset (*def_rhs_basep));
 	    }
 	  else
 	    {
@@ -841,8 +841,8 @@ forward_propagate_addr_expr_1 (tree name, tree def_rhs,
 	  if (TREE_CODE (*def_rhs_basep) == MEM_REF)
 	    {
 	      new_base = TREE_OPERAND (*def_rhs_basep, 0);
-	      new_offset = fold_convert (TREE_TYPE (TREE_OPERAND (rhs, 1)),
-					 TREE_OPERAND (*def_rhs_basep, 1));
+	      new_offset = wide_int_to_tree (TREE_TYPE (TREE_OPERAND (rhs, 1)),
+					     mem_ref_offset (*def_rhs_basep));
 	    }
 	  else
 	    {
