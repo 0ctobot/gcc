@@ -1305,6 +1305,27 @@ pt_solutions_intersect (const pt_solution *pt1, const pt_solution *pt2)
   return res;
 }
 
+/* Return true if the points-to solution PT1 includes everything that PT2
+   includes.  The answer can be false for a variable of PT2 that PT1 only
+   includes as part of all global or escaped memory.  */
+
+bool
+pt_solution_includes_solution (const pt_solution *pt1, const pt_solution *pt2)
+{
+  if (pt1->anything)
+    return true;
+
+  return (!pt2->anything
+	  && (pt1->nonlocal || !pt2->nonlocal)
+	  && (pt1->escaped || !pt2->escaped)
+	  && (pt1->ipa_escaped || !pt2->ipa_escaped)
+	  && (pt1->const_pool || !pt2->const_pool)
+	  && (!pt2->vars
+	      || bitmap_empty_p (pt2->vars)
+	      || (pt1->vars
+		  && !bitmap_intersect_compl_p (pt2->vars, pt1->vars))));
+}
+
 
 /* Initialize things necessary to perform PTA.  */
 

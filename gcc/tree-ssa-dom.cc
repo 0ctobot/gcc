@@ -1400,6 +1400,26 @@ dump_dominator_optimization_stats (FILE *file,
 }
 
 
+/* Return true if the SSA name NEW_NAME can replace the equal OLD_NAME.  Equal
+   pointers can belong to different objects, since the end of an array can be
+   the address of the next object.  NEW_NAME has to point to everything that
+   OLD_NAME points to, or an access to one of the objects would turn into an
+   access to the other.  */
+
+static bool
+equal_name_can_replace_p (tree old_name, tree new_name)
+{
+  if (!POINTER_TYPE_P (TREE_TYPE (old_name)))
+    return true;
+
+  const pt_solution *new_pt = ssa_name_pt_solution (new_name);
+  if (!new_pt || new_pt->anything)
+    return true;
+
+  const pt_solution *old_pt = ssa_name_pt_solution (old_name);
+  return old_pt && pt_solution_includes_solution (new_pt, old_pt);
+}
+
 /* Similarly, but assume that X and Y are the two operands of an EQ_EXPR.
    This constrains the cases in which we may treat this as assignment.  */
 
@@ -1454,6 +1474,9 @@ record_equality (tree x, tree y, class const_and_copies *const_and_copies)
   if (HONOR_SIGNED_ZEROS (x)
       && (TREE_CODE (y) != REAL_CST
 	  || real_equal (&dconst0, &TREE_REAL_CST (y))))
+    return;
+
+  if (TREE_CODE (y) == SSA_NAME && !equal_name_can_replace_p (x, y))
     return;
 
   const_and_copies->record_const_or_copy (x, y, prev_x);

@@ -188,6 +188,8 @@ extern bool pt_solution_includes_auto (const pt_solution *);
 extern bool pt_solution_includes (const pt_solution *, const_tree);
 extern bool pt_solution_includes_const_pool (const pt_solution *);
 extern bool pt_solutions_intersect (const pt_solution *, const pt_solution *);
+extern bool pt_solution_includes_solution (const pt_solution *,
+					   const pt_solution *);
 extern void pt_solution_reset (struct pt_solution *);
 extern void pt_solution_set (struct pt_solution *, bitmap, bool);
 extern void pt_solution_set_var (struct pt_solution *, tree);
