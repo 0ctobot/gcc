@@ -1683,7 +1683,17 @@ gimple_call_arg_flags (const gcall *stmt, unsigned arg)
   int flags = 0;
 
   if (fnspec.known_p ())
-    flags = fnspec.arg_eaf_flags (arg);
+    {
+      flags = fnspec.arg_eaf_flags (arg);
+
+      /* No builtin with a fnspec returns an address as an integer, unless the
+	 fnspec says that it returns an argument.  Its result is a length, the
+	 outcome of a comparison, or a value that it read.  */
+      if (gimple_call_builtin_p (stmt, BUILT_IN_NORMAL)
+	  && !POINTER_TYPE_P (gimple_call_return_type (stmt))
+	  && !fnspec.returns_arg (NULL))
+	flags |= EAF_NOT_RETURNED_DIRECTLY;
+    }
   tree callee = gimple_call_fndecl (stmt);
   if (callee)
     {
