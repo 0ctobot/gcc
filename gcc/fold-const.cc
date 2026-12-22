@@ -9746,6 +9746,8 @@ fold_unary_loc (location_t loc, enum tree_code code, tree type, tree op0)
 	  tem = fold_build2_loc (loc, MEM_REF, type,
 				 TREE_OPERAND (op0, 0), TREE_OPERAND (op0, 1));
 	  REF_REVERSE_STORAGE_ORDER (tem) = REF_REVERSE_STORAGE_ORDER (op0);
+	  TREE_THIS_VOLATILE (tem) = TREE_THIS_VOLATILE (op0);
+	  TREE_SIDE_EFFECTS (tem) = TREE_SIDE_EFFECTS (op0);
 	  return tem;
 	}
 
