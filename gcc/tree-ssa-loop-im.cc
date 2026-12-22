@@ -1781,7 +1781,10 @@ gather_mem_refs_stmt (class loop *loop, gimple *stmt)
 		  tree ref_alias_type = reference_alias_ptr_type (*mem);
 		  unsigned int ref_align = get_object_alignment (*mem);
 		  tree ref_type = TREE_TYPE (*mem);
-		  tree tmp = build1 (ADDR_EXPR, ptr_type_node,
+		  /* The type of the address tells which address space the
+		     reference is in.  */
+		  tree tmp = build1 (ADDR_EXPR,
+				     build_pointer_type (TREE_TYPE (mem_base)),
 				     unshare_expr (mem_base));
 		  if (TYPE_ALIGN (ref_type) != ref_align)
 		    ref_type = build_aligned_type (ref_type, ref_align);
