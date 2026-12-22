@@ -28229,15 +28229,18 @@ aarch64_sve_expand_vector_init (rtx target, const rtx_vector_builder &builder,
        (target, builder, nelts, nelts_reqd))
     return true;
 
-  /* Case 2: Vector contains leading constants.  */
+  /* Case 2: Vector contains leading constants.  Reversing the whole TARGET only
+     puts the elements in the right place if they fill it, which the elements of
+     a sub-vector don't.  */
 
   rtx_vector_builder rev_builder (mode, nelts_reqd, 1);
   for (int i = 0; i < nelts_reqd; i++)
     rev_builder.quick_push (builder.elt (nelts_reqd - i - 1));
   rev_builder.finalize ();
 
-  if (aarch64_sve_expand_vector_init_handle_trailing_constants
-       (target, rev_builder, nelts, nelts_reqd))
+  if (nelts_reqd == nelts
+      && aarch64_sve_expand_vector_init_handle_trailing_constants
+	   (target, rev_builder, nelts, nelts_reqd))
     {
       emit_insn (gen_aarch64_sve_rev (mode, target, target));
       return true;
