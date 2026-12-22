@@ -1882,6 +1882,13 @@ scan_expr_access (tree expr, gimple *stmt, isra_scan_context ctx,
       return;
     }
 
+  /* The replacement would be a gimple register, which has no accesses.  */
+  if (TREE_THIS_VOLATILE (expr))
+    {
+      disqualify_split_candidate (desc, "Encountered a volatile access.");
+      return;
+    }
+
   /* The replacement of the enclosing component is a gimple register, and a
      register cannot be the base of a store that only defines a part of it.  */
   if (partial_ref && ctx == ISRA_CTX_STORE)
