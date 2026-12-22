@@ -6105,9 +6105,7 @@ visit_nary_op (tree lhs, gassign *stmt)
 	}
       break;
     case TRUNC_DIV_EXPR:
-      /* (-a) / b == -(a / b) does not hold for INT_MIN.  */
-      if (!ANY_INTEGRAL_TYPE_P (type)
-	  || !TYPE_OVERFLOW_UNDEFINED (type))
+      if (!ANY_INTEGRAL_TYPE_P (type) || TYPE_UNSIGNED (type))
 	break;
       /* Fallthru.  */
     case RDIV_EXPR:
@@ -6129,11 +6127,31 @@ visit_nary_op (tree lhs, gassign *stmt)
 	    {
 	      unsigned j = i == 0 ? 1 : 0;
 	      tree ops[2];
-	      if (!overflow_undef_p)
+	      /* The negation of any constant but INT_MIN is known not to
+		 overflow.  */
+	      const bool cst_p = (TREE_CODE (rhs[i]) == INTEGER_CST
+				  && may_negate_without_overflow_p (rhs[i]));
+	      /* Whether that's known wherever rhs[i] is available.  */
+	      bool neg_ok_p = !overflow_undef_p || cst_p;
+	      /* (-a) / b == -(a / b) does not hold for INT_MIN.  */
+	      if (code == TRUNC_DIV_EXPR
+		  && !TYPE_OVERFLOW_UNDEFINED (type)
+		  && !cst_p)
+		continue;
+	      if (neg_ok_p)
 		{
 		  gimple_match_op match_op (gimple_match_cond::UNCOND,
 					    NEGATE_EXPR, type, rhs[i]);
 		  ops[i] = vn_nary_build_or_lookup_1 (&match_op, false, true);
+		}
+	      else if (TREE_CODE (rhs[i]) == SSA_NAME
+		       && is_gimple_assign (SSA_NAME_DEF_STMT (rhs[i]))
+		       && (gimple_assign_rhs_code (SSA_NAME_DEF_STMT (rhs[i]))
+			   == NEGATE_EXPR))
+		{
+		  /* The IL computes rhs[i] as -x, so -rhs[i] is x.  */
+		  ops[i] = gimple_assign_rhs1 (SSA_NAME_DEF_STMT (rhs[i]));
+		  neg_ok_p = true;
 		}
 	      else
 		{
@@ -6152,6 +6170,17 @@ visit_nary_op (tree lhs, gassign *stmt)
 		  && (ops[0] = vn_nary_op_lookup_pieces (2, code,
 							 type, ops, NULL)))
 		{
+		  /* The negated product can be INT_MIN when the other one
+		     overflows, so this is only valid where the other one is
+		     executed.  Leave STMT to PRE elsewhere.  */
+		  if (overflow_undef_p && code == MULT_EXPR && neg_ok_p)
+		    {
+		      if (!(rpo_avail && vn_context_bb
+			    && rpo_avail->eliminate_avail (vn_context_bb,
+							   ops[0])))
+			continue;
+		      neg_ok_p = false;
+		    }
 		  gimple_match_op match_op (gimple_match_cond::UNCOND,
 					    NEGATE_EXPR, type, ops[0]);
 		  result = vn_nary_build_or_lookup_1 (&match_op, true, false);
@@ -6163,7 +6192,7 @@ visit_nary_op (tree lhs, gassign *stmt)
 			 the expression of stmt, that would make it
 			 available to computations not dominated by
 			 ops[i].  */
-		      if (!overflow_undef_p && TREE_CODE (result) == SSA_NAME)
+		      if (neg_ok_p && TREE_CODE (result) == SSA_NAME)
 			vn_nary_op_insert_stmt (stmt, result);
 		      return changed;
 		    }
