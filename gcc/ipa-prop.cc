@@ -5243,15 +5243,25 @@ update_jump_functions_after_inlining (struct cgraph_edge *cs,
 		  gcc_unreachable ();
 		}
 
-	      if (src->m_vr && src->m_vr->known_p ())
+	      /* DST passes on the value of the parameter that SRC initializes,
+		 so the range of SRC has to be converted to the type of that
+		 parameter first.  Its sign decides how a wider DST extends the
+		 value, and the range of SRC can have another sign.  */
+	      tree parm_type = ipa_get_type (old_inline_root_info, dst_fid);
+	      value_range pvr (parm_type);
+	      if (src->m_vr
+		  && src->m_vr->known_p ()
+		  && ipa_vr_operation_and_type_effects (pvr, *src->m_vr,
+							NOP_EXPR, parm_type,
+							src->m_vr->type ()))
 		{
-		  value_range svr (src->m_vr->type ());
+		  value_range svr (parm_type);
 		  if (!dst->m_vr || !dst->m_vr->known_p ())
-		    ipa_set_jfunc_vr (dst, *src->m_vr);
-		  else if (ipa_vr_operation_and_type_effects (svr, *src->m_vr,
+		    ipa_set_jfunc_vr (dst, pvr);
+		  else if (ipa_vr_operation_and_type_effects (svr, pvr,
 							   NOP_EXPR,
 							   dst->m_vr->type (),
-							   src->m_vr->type ()))
+							   parm_type))
 		    {
 		      value_range dvr;
 		      dst->m_vr->get_vrange (dvr);
