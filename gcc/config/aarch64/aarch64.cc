@@ -30457,33 +30457,25 @@ aarch64_evpc_tbl (struct expand_vec_perm_d *d)
 static bool
 aarch64_evpc_sve_tbl (struct expand_vec_perm_d *d)
 {
+  /* TBL reads a single vector.  Leave a permutation of two vectors to the
+     vec_perm optab, since the general TBL+SUB+TBL+ORR sequence is too expensive
+     to be considered a "native" constant permutation.  Not doing this would
+     undermine code that queries can_vec_perm_const_p with allow_variable_p set
+     to false.  See PR121027.
+
+     The optab isn't used if the elements are too small to hold all selector
+     indices, as in a 2048-bit vector of bytes.  The sequence above would be
+     wrong there too: once it's cut to 8 bits, an index into the second vector
+     selects from the first one.  */
   if (!d->one_vector_p)
-    {
-      /* aarch64_expand_sve_vec_perm does not yet handle variable-length
-	 vectors.  */
-      if (!d->perm.length ().is_constant ())
-	return false;
-
-      /* This permutation reduces to the vec_perm optab if the elements are
-	 large enough to hold all selector indices.  Do not handle that case
-	 here, since the general TBL+SUB+TBL+ORR sequence is too expensive to
-	 be considered a "native" constant permutation.
-
-	 Not doing this would undermine code that queries can_vec_perm_const_p
-	 with allow_variable_p set to false.  See PR121027.  */
-      if (selector_fits_mode_p (d->vmode, d->perm))
-	return false;
-    }
+    return false;
 
   if (d->testing_p)
     return true;
 
   machine_mode sel_mode = related_int_vector_mode (d->vmode).require ();
   rtx sel = vec_perm_indices_to_rtx (sel_mode, d->perm);
-  if (d->one_vector_p)
-    emit_unspec2 (d->target, UNSPEC_TBL, d->op0, force_reg (sel_mode, sel));
-  else
-    aarch64_expand_sve_vec_perm (d->target, d->op0, d->op1, sel);
+  emit_unspec2 (d->target, UNSPEC_TBL, d->op0, force_reg (sel_mode, sel));
   return true;
 }
 
