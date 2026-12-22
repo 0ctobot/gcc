@@ -238,6 +238,60 @@ tree get_ix86_builtin (enum ix86_builtins c)
 HOST_WIDE_INT deferred_isa_values = 0;
 HOST_WIDE_INT deferred_isa_values2 = 0;
 
+/* Return the attributes of the builtin function CODE.  No builtin calls back
+   into the current unit, which makes them leaf functions.  A leaf function is
+   taken to neither read nor write the unit's static variables.  That's wrong
+   for the memory barriers and for the builtins that arm a monitor, wait,
+   serialize, delimit a transaction or the tracking of its loads, or send or
+   control user interrupts, since another thread or an interrupt handler can
+   access the variables on the other side of those.  It's also wrong for the
+   builtins that write back the caches or write the flags, the protection keys,
+   a segment base, or an MSR, since an access can have a different effect on the
+   other side of those.  */
+
+static tree
+ix86_builtin_attributes (enum ix86_builtins code)
+{
+  switch (code)
+    {
+    case IX86_BUILTIN_CLUI:
+    case IX86_BUILTIN_LFENCE:
+    case IX86_BUILTIN_MFENCE:
+    case IX86_BUILTIN_MONITOR:
+    case IX86_BUILTIN_MONITORX:
+    case IX86_BUILTIN_MWAIT:
+    case IX86_BUILTIN_MWAITX:
+    case IX86_BUILTIN_PAUSE:
+    case IX86_BUILTIN_SENDUIPI:
+    case IX86_BUILTIN_SERIALIZE:
+    case IX86_BUILTIN_SFENCE:
+    case IX86_BUILTIN_STUI:
+    case IX86_BUILTIN_TPAUSE:
+    case IX86_BUILTIN_UMONITOR:
+    case IX86_BUILTIN_UMWAIT:
+    case IX86_BUILTIN_UWRMSR:
+    case IX86_BUILTIN_WBINVD:
+    case IX86_BUILTIN_WBNOINVD:
+    case IX86_BUILTIN_WRFSBASE32:
+    case IX86_BUILTIN_WRFSBASE64:
+    case IX86_BUILTIN_WRGSBASE32:
+    case IX86_BUILTIN_WRGSBASE64:
+    case IX86_BUILTIN_WRITE_FLAGS:
+    case IX86_BUILTIN_WRPKRU:
+    case IX86_BUILTIN_XBEGIN:
+    case IX86_BUILTIN_XEND:
+    case IX86_BUILTIN_XRESLDTRK:
+    case IX86_BUILTIN_XSUSLDTRK:
+      return NULL_TREE;
+
+    default:
+      if (ix86_builtins[(int) IX86_BUILTIN_MAX] == NULL_TREE)
+	ix86_builtins[(int) IX86_BUILTIN_MAX]
+	  = build_tree_list (get_identifier ("leaf"), NULL_TREE);
+      return ix86_builtins[(int) IX86_BUILTIN_MAX];
+    }
+}
+
 /* Add an ix86 target builtin function with CODE, NAME and TYPE.  Save the
    MASK and MASK2 of which isa_flags and ix86_isa_flags2 to use in the
    ix86_builtins_isa array.  Stores the function decl in the ix86_builtins
@@ -306,10 +360,7 @@ def_builtin (HOST_WIDE_INT mask, HOST_WIDE_INT mask2,
 	  ix86_builtins_isa[(int) code].set_and_not_built_p = false;
 	  if (!flag_non_call_exceptions)
 	    TREE_NOTHROW (decl) = 1;
-	  if (ix86_builtins[(int) IX86_BUILTIN_MAX] == NULL_TREE)
-	    ix86_builtins[(int) IX86_BUILTIN_MAX]
-	      = build_tree_list (get_identifier ("leaf"), NULL_TREE);
-	  DECL_ATTRIBUTES (decl) = ix86_builtins[(int) IX86_BUILTIN_MAX];
+	  DECL_ATTRIBUTES (decl) = ix86_builtin_attributes (code);
 	}
       else
 	{
@@ -410,10 +461,8 @@ ix86_add_new_builtins (HOST_WIDE_INT isa, HOST_WIDE_INT isa2)
 	    DECL_PURE_P (decl) = 1;
 	  if (!flag_non_call_exceptions)
 	    TREE_NOTHROW (decl) = 1;
-	  if (ix86_builtins[(int) IX86_BUILTIN_MAX] == NULL_TREE)
-	    ix86_builtins[(int) IX86_BUILTIN_MAX]
-	      = build_tree_list (get_identifier ("leaf"), NULL_TREE);
-	  DECL_ATTRIBUTES (decl) = ix86_builtins[(int) IX86_BUILTIN_MAX];
+	  DECL_ATTRIBUTES (decl)
+	    = ix86_builtin_attributes ((enum ix86_builtins) i);
 	}
     }
 
