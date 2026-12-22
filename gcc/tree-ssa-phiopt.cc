@@ -3741,8 +3741,16 @@ cond_store_replacement (basic_block middle_bb, basic_block join_bb, edge e0,
     basep = &TREE_OPERAND (*basep, 0);
   if (TREE_CODE (*basep) == MEM_REF
       || TREE_CODE (*basep) == TARGET_MEM_REF)
-    TREE_OPERAND (*basep, 1)
-      = fold_convert (ptr_type_node, TREE_OPERAND (*basep, 1));
+    {
+      /* Keep the address space that the type of the offset points to, since
+	 a conversion between two address spaces isn't a constant.  */
+      tree &offset = TREE_OPERAND (*basep, 1);
+      qualifier_set quals
+	{TYPE_UNQUALIFIED, TYPE_ADDR_SPACE (TREE_TYPE (TREE_TYPE (offset)))};
+      offset = fold_convert (build_pointer_type
+			       (build_qualified_type (void_type_node, quals)),
+			     offset);
+    }
   else
     *basep = build2 (MEM_REF, TREE_TYPE (*basep),
 		     build_fold_addr_expr (*basep),
