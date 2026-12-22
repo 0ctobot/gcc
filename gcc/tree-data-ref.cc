@@ -133,8 +133,6 @@ static struct datadep_stats
 static bool subscript_dependence_tester_1 (struct data_dependence_relation *,
 					   unsigned int, unsigned int,
 					   class loop *);
-static bool object_address_invariant_in_loop_p (const class loop *,
-						const_tree);
 /* Returns true iff A divides B.  */
 
 static inline bool
@@ -3137,7 +3135,7 @@ conflict_fn_no_dependence (void)
 
 /* Returns true if the address of OBJ is invariant in LOOP.  */
 
-static bool
+bool
 object_address_invariant_in_loop_p (const class loop *loop, const_tree obj)
 {
   while (handled_component_p (obj))

@@ -564,15 +564,32 @@ tree_loop_unroll_and_jam (void)
 	  dra = DDR_A (ddr);
 	  drb = DDR_B (ddr);
 
-	  /* Self dependencies of reads are harmless, as are those of writes
-	     to a location invariant in the whole loop nest, since the last
-	     write stays last.  Otherwise jamming can reorder writes to the
-	     same location, so check the distance vectors of a self write like
-	     those of other pairs.  */
-	  if (dra == drb
-	      && (!DR_IS_WRITE (dra)
-		  || !any_access_function_variant_p (dra, outer)))
-	    continue;
+	  /* Self dependencies of reads are harmless.  Jamming can reorder
+	     writes to the same location, so check the distance vectors of a
+	     self write like those of other pairs.  A location that's invariant
+	     in the whole loop nest doesn't have any useful ones, though: the
+	     last write stays last if every iteration of the inner loop writes
+	     there, but the last write that's executed under a condition can be
+	     in an early iteration of the inner loop, and an older write from a
+	     later one then ends up behind it.  The access functions don't
+	     describe the base object, whose address can also change in the
+	     loop nest when it comes from a table or from an index that was
+	     looked up.  */
+	  if (dra == drb)
+	    {
+	      if (!DR_IS_WRITE (dra))
+		continue;
+	      if (!any_access_function_variant_p (dra, outer)
+		  && object_address_invariant_in_loop_p (outer,
+							 DR_BASE_OBJECT (dra)))
+		{
+		  if (dominated_by_p (CDI_DOMINATORS, loop->latch,
+				      gimple_bb (DR_STMT (dra))))
+		    continue;
+		  unroll_factor = 0;
+		  break;
+		}
+	    }
 
 	  /* Now check the distance vector, for determining a sensible
 	     outer unroll factor, and for validity of merging the inner

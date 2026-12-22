@@ -593,6 +593,8 @@ dr_alignment (data_reference *dr)
   return dr_alignment (&DR_INNERMOST (dr));
 }
 
+extern bool object_address_invariant_in_loop_p (const class loop *,
+						const_tree);
 extern bool dr_may_alias_p (const struct data_reference *,
 			    const struct data_reference *, class loop *);
 extern bool dr_equal_offsets_p (struct data_reference *,
