@@ -23696,7 +23696,8 @@ gen = gen_insn_fix<fixunssuffix>_trunc<ssehalfvecmodelower><vunpckfixt_model>2;
 
 (define_insn "sse2_clflush"
   [(unspec_volatile [(match_operand 0 "address_operand" "p")]
-		    UNSPECV_CLFLUSH)]
+		    UNSPECV_CLFLUSH)
+   (clobber (mem:BLK (scratch)))]
   "TARGET_SSE2"
   "clflush\t%a0"
   [(set_attr "type" "sse")
@@ -23709,7 +23710,8 @@ gen = gen_insn_fix<fixunssuffix>_trunc<ssehalfvecmodelower><vunpckfixt_model>2;
 (define_insn "sse3_mwait"
   [(unspec_volatile [(match_operand:SI 0 "register_operand" "c")
 		     (match_operand:SI 1 "register_operand" "a")]
-		    UNSPECV_MWAIT)]
+		    UNSPECV_MWAIT)
+   (clobber (mem:BLK (scratch)))]
   "TARGET_MWAIT"
 ;; 64bit version is "mwait %rax,%rcx". But only lower 32bits are used.
 ;; Since 32bit register operands are implicitly zero extended to 64bit,
@@ -23721,7 +23723,8 @@ gen = gen_insn_fix<fixunssuffix>_trunc<ssehalfvecmodelower><vunpckfixt_model>2;
   [(unspec_volatile [(match_operand:P 0 "register_operand" "a")
 		     (match_operand:SI 1 "register_operand" "c")
 		     (match_operand:SI 2 "register_operand" "d")]
-		    UNSPECV_MONITOR)]
+		    UNSPECV_MONITOR)
+   (clobber (mem:BLK (scratch)))]
   "TARGET_MWAIT"
 ;; 64bit version is "monitor %rax,%rcx,%rdx". But only lower 32bits in
 ;; RCX and RDX are used.  Since 32bit register operands are implicitly
