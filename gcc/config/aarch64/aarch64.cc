@@ -26445,17 +26445,18 @@ aarch64_expand_maskloadstore (rtx *operands, machine_mode mode)
 {
   /* If the predicate in operands[2] is a patterned SVE PTRUE predicate
      with patterns VL1, VL2, VL4, VL8, or VL16 and at most the bottom
-     128 bits are loaded/stored, emit an ASIMD load/store.  */
+     128 bits are loaded/stored, emit an ASIMD load/store.  This doesn't work
+     on big-endian targets, where the lowpart of an SVE register holds the
+     last elements and not the first ones.  */
   int vl = aarch64_partial_ptrue_length (operands[2]);
   int width = vl * GET_MODE_UNIT_BITSIZE (mode);
 
   /* A forwarded 128-bit load needs an Adv. SIMD register move.  */
-  if (width <= 128
+  if (!BYTES_BIG_ENDIAN
+      && width <= 128
       && (width != 128 || TARGET_SIMD)
       && pow2p_hwi (vl)
-      && (vl == 1
-	  || (!BYTES_BIG_ENDIAN
-	      && aarch64_classify_vector_mode (mode) == VEC_SVE_DATA)))
+      && (vl == 1 || aarch64_classify_vector_mode (mode) == VEC_SVE_DATA))
     {
       machine_mode new_mode;
       if (known_eq (width, 128))
