@@ -446,6 +446,13 @@ ptr_deref_may_alias_ref_p_1 (tree ptr, ao_ref *ref)
 bool
 ptrs_compare_unequal (tree ptr1, tree ptr2)
 {
+  /* The parameters of an assume function are copies of the variables that the
+     assumption uses.  Points-to analysis doesn't know that the address of
+     such a copy stands for the address of the original variable, which other
+     pointers can point to.  */
+  if (cfun && cfun->assume_function)
+    return false;
+
   /* First resolve the pointers down to a SSA name pointer base or
      a VAR_DECL, PARM_DECL or RESULT_DECL.  This explicitly does
      not yet try to handle LABEL_DECLs, FUNCTION_DECLs, CONST_DECLs
