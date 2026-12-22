@@ -32,6 +32,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "stor-layout.h"
 #include "gimplify.h"
 #include "gimple-iterator.h"
+#include "gimple-fold.h"
 #include "gimplify-me.h"
 #include "tree-cfg.h"
 #include "tree-dfa.h"
@@ -924,6 +925,14 @@ ipa_param_adjustments::modify_call (cgraph_edge *cs,
 	    expr = create_tmp_reg (TREE_TYPE (expr));
 	  gimple_assign_set_lhs (tem, expr);
 	  gsi_insert_before (&gsi, tem, GSI_SAME_STMT);
+	  /* The callee may only load this part of the aggregate under a
+	     condition.  If it's a _Bool, its byte can hold any value when the
+	     condition is false, so mask it.  */
+	  if (gimple_in_ssa_p (cfun) && gimple_needing_rewrite_undefined (tem))
+	    {
+	      gimple_stmt_iterator tem_gsi = gsi_for_stmt (tem);
+	      rewrite_to_defined_unconditional (&tem_gsi);
+	    }
 	}
       vargs.quick_push (expr);
     }
