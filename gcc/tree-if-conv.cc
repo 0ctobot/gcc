@@ -3052,8 +3052,10 @@ predicate_load_or_store (gimple_stmt_iterator *gsi, gassign *stmt, tree mask)
   tree rhs = gimple_assign_rhs1 (stmt);
   tree ref = TREE_CODE (lhs) == SSA_NAME ? rhs : lhs;
   mark_addressable (ref);
-  tree addr = force_gimple_operand_gsi (gsi, build_fold_addr_expr (ref),
-					true, NULL_TREE, true, GSI_SAME_STMT);
+  tree addr_type = build_pointer_type (ref_type_with_addr_space (ref));
+  tree addr = build_fold_addr_expr_with_type (ref, addr_type);
+  addr = force_gimple_operand_gsi (gsi, addr, true, NULL_TREE, true,
+				   GSI_SAME_STMT);
   tree ptr = build_int_cst (reference_alias_ptr_type (ref),
 			    get_object_alignment (ref));
   /* Copy points-to info if possible.  */
