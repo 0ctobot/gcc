@@ -54,6 +54,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "domwalk.h"
 #include "tree-ssa-address.h"
 #include "tree-affine.h"
+#include "tree-dfa.h"
 #include "tree-eh.h"
 #include "builtins.h"
 #include "tree-ssa-dce.h"
@@ -1965,13 +1966,47 @@ dump_incr_vec (void)
     }
 }
 
+/* The base pointer of a MEM_REF has to point into the object that is
+   accessed.  The sum of the base expression and the stride of CAND_REF
+   candidate C can point before that object, for example if REF, the
+   reference of C, has the subscript I + 1 and I is -1.  Return a
+   nonnegative constant that turns the sum into a pointer into the
+   object, which is zero if the sum is known to be one.  */
+
+static offset_int
+base_adjustment_for_ref (tree ref, slsr_cand_t c)
+{
+  poly_int64 bitpos, size, max_size;
+  offset_int start, off;
+  bool reverse;
+
+  /* The index of C is the distance from the sum to the access.  It's negative
+     for the subscript I - 1 too if I is unsigned.  */
+  offset_int index = wi::sext (c->index, TYPE_PRECISION (sizetype));
+  if (wi::les_p (index, 0))
+    return 0;
+
+  /* REF can't access anything below its own base pointer plus START.  */
+  tree base = get_ref_base_and_extent (ref, &bitpos, &size, &max_size,
+				       &reverse);
+  if (TREE_CODE (base) != MEM_REF
+      || !mem_ref_offset (base).is_constant (&start)
+      || !poly_offset_int (bitpos).is_constant (&off))
+    return index;
+  start += off >> LOG2_BITS_PER_UNIT;
+
+  /* The access is therefore at least START bytes into the object.  */
+  return wi::smax (index - wi::smax (start, 0), 0);
+}
+
 /* Replace *EXPR in candidate C with an equivalent strength-reduced
-   data reference.  */
+   data reference, whose base pointer is the sum of the base expression of C,
+   its stride, and ADJUSTMENT.  */
 
 static void
-replace_ref (tree *expr, slsr_cand_t c)
+replace_ref (tree *expr, slsr_cand_t c, const offset_int &adjustment)
 {
-  tree add_expr, mem_ref, acc_type = TREE_TYPE (*expr);
+  tree offset, add_expr, mem_ref, acc_type = TREE_TYPE (*expr);
   unsigned HOST_WIDE_INT misalign;
   unsigned align;
 
@@ -1983,10 +2018,15 @@ replace_ref (tree *expr, slsr_cand_t c)
   if (align < TYPE_ALIGN (acc_type))
     acc_type = build_aligned_type (acc_type, align);
 
+  offset = c->stride;
+  if (adjustment != 0)
+    offset = fold_build2 (PLUS_EXPR, sizetype, offset,
+			  wide_int_to_tree (sizetype, adjustment));
   add_expr = fold_build2 (POINTER_PLUS_EXPR, c->cand_type,
-			  c->base_expr, c->stride);
+			  c->base_expr, offset);
   mem_ref = fold_build2 (MEM_REF, acc_type, add_expr,
-			 wide_int_to_tree (c->cand_type, c->index));
+			 wide_int_to_tree (c->cand_type,
+					   c->index - adjustment));
 
   /* Gimplify the base addressing expression for the new MEM_REF tree.  */
   gimple_stmt_iterator gsi = gsi_for_stmt (c->cand_stmt);
@@ -2018,10 +2058,13 @@ valid_mem_ref_cand_p (slsr_cand_t c)
 
 /* Replace CAND_REF candidate C, each sibling of candidate C, and each
    dependent of candidate C with an equivalent strength-reduced data
-   reference.  */
+   reference.  BASIS is a candidate that C depends on, or NULL, and
+   BASIS_ADJUSTMENT is the adjustment of the base pointer that was used
+   for it.  */
 
 static void
-replace_refs (slsr_cand_t c)
+replace_refs (slsr_cand_t c, slsr_cand_t basis,
+	      const offset_int &basis_adjustment)
 {
   /* Replacing a chain of only 2 candidates which are valid memory references
      is generally counter-productive because you cannot recoup the additional
@@ -2039,16 +2082,17 @@ replace_refs (slsr_cand_t c)
       print_gimple_stmt (dump_file, c->cand_stmt, 0);
     }
 
-  if (gimple_vdef (c->cand_stmt))
-    {
-      tree *lhs = gimple_assign_lhs_ptr (c->cand_stmt);
-      replace_ref (lhs, c);
-    }
-  else
-    {
-      tree *rhs = gimple_assign_rhs1_ptr (c->cand_stmt);
-      replace_ref (rhs, c);
-    }
+  tree *ref = (gimple_vdef (c->cand_stmt)
+	       ? gimple_assign_lhs_ptr (c->cand_stmt)
+	       : gimple_assign_rhs1_ptr (c->cand_stmt));
+
+  /* BASIS was accessed before C, so C can use the same base pointer.  The
+     base expressions differ if BASIS was found through an alternative base,
+     though.  */
+  offset_int adjustment = basis_adjustment;
+  if (!basis || !operand_equal_p (c->base_expr, basis->base_expr, 0))
+    adjustment = base_adjustment_for_ref (*ref, c);
+  replace_ref (ref, c, adjustment);
 
   if (dump_file && (dump_flags & TDF_DETAILS))
     {
@@ -2058,10 +2102,10 @@ replace_refs (slsr_cand_t c)
     }
 
   if (c->sibling)
-    replace_refs (lookup_cand (c->sibling));
+    replace_refs (lookup_cand (c->sibling), basis, basis_adjustment);
 
   if (c->dependent)
-    replace_refs (lookup_cand (c->dependent));
+    replace_refs (lookup_cand (c->dependent), c, adjustment);
 }
 
 /* Return TRUE if candidate C is dependent upon a PHI.  */
@@ -4009,7 +4053,7 @@ analyze_candidates_and_replace (void)
       /* If this is a chain of CAND_REFs, unconditionally replace
 	 each of them with a strength-reduced data reference.  */
       if (c->kind == CAND_REF)
-	replace_refs (c);
+	replace_refs (c, NULL, 0);
 
       /* If the common stride of all related candidates is a known
 	 constant, each candidate without a phi-dependence can be
