@@ -13743,7 +13743,12 @@ component_ref_field_offset (tree exp)
 static tree
 get_initializer_for (tree init, tree decl)
 {
-  STRIP_NOPS (init);
+  /* The initializer that was copied from another const object can have a
+     conversion between two structure types, which STRIP_NOPS keeps.  */
+  while (CONVERT_EXPR_P (init)
+	 || TREE_CODE (init) == NON_LVALUE_EXPR
+	 || TREE_CODE (init) == VIEW_CONVERT_EXPR)
+    init = TREE_OPERAND (init, 0);
 
   tree fld, fld_init;
   unsigned HOST_WIDE_INT i;
