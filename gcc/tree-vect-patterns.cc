@@ -3582,11 +3582,12 @@ vect_recog_mulhs_pattern (vec_info *vinfo,
     }
 
   /* A .MULHS or .MULHRS result doesn't always fit in NEW_TYPE: 0xff * 0xff >> 7
-     needs 9 bits.  That's only fine when the users ignore the upper bits, which
-     TARGET_PRECISION can't tell us when vect_recog_over_widening_pattern has
-     already narrowed the shift, since only the original statement has a
-     min_output_precision.  */
-  if (ifn != IFN_MULH
+     needs 9 bits.  A .MULH result does, but it's extended with the sign of
+     NEW_TYPE, whereas the shift extends with the sign of LHS_TYPE.  That's only
+     fine when the users ignore the upper bits, which TARGET_PRECISION can't
+     tell us when vect_recog_over_widening_pattern has already narrowed the
+     shift, since only the original statement has a min_output_precision.  */
+  if ((ifn != IFN_MULH || TYPE_SIGN (new_type) != TYPE_SIGN (lhs_type))
       && (vect_orig_stmt (last_stmt_info)->min_output_precision
 	  > mult_precision))
     return NULL;
@@ -3745,6 +3746,16 @@ vect_recog_average_pattern (vec_info *vinfo,
   if (TYPE_PRECISION (new_type) < target_precision)
     new_type = build_nonstandard_integer_type (target_precision,
 					       TYPE_UNSIGNED (new_type));
+
+  /* The shift of an unsigned sum clears the top bit of TYPE, whereas a negative
+     average sets it when it's extended from NEW_TYPE.  See whether the users
+     need that bit.  As in vect_recog_mulhs_pattern, only the original statement
+     can tell.  */
+  if (!TYPE_UNSIGNED (new_type)
+      && TYPE_UNSIGNED (type)
+      && (vect_orig_stmt (last_stmt_info)->min_output_precision
+	  >= TYPE_PRECISION (type)))
+    return NULL;
 
   /* Check for target support.  */
   tree new_vectype = get_vectype_for_scalar_type (vinfo, new_type);
