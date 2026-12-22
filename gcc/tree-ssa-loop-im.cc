@@ -466,7 +466,16 @@ movement_possibility (gimple *stmt)
       FOR_EACH_PHI_OR_STMT_USE (use_p, stmt, ssa_iter, SSA_OP_USE)
 	if (TREE_CODE (USE_FROM_PTR (use_p)) == SSA_NAME
 	    && ssa_name_maybe_undef_p (USE_FROM_PTR (use_p)))
-	  return MOVE_PRESERVE_EXECUTION;
+	  {
+	    /* A PHI with two arguments is moved as a COND_EXPR, which uses
+	       both of them and can fold to an operation on both.  Don't make
+	       conditional undefs unconditional, not even if the PHI itself is
+	       always executed.  */
+	    if (gimple_code (stmt) == GIMPLE_PHI
+		&& gimple_phi_num_args (stmt) > 1)
+	      return MOVE_IMPOSSIBLE;
+	    return MOVE_PRESERVE_EXECUTION;
+	  }
     }
   return pos;
 }
@@ -902,6 +911,11 @@ determine_max_movement (gimple *stmt, bool must_preserve_exec)
 	  /* Fold in dependencies and cost of the condition.  */
 	  FOR_EACH_SSA_TREE_OPERAND (val, cond, iter, SSA_OP_USE)
 	    {
+	      /* The condition is moved along with the PHI, so the block that
+		 it's in doesn't guard it anymore.  Don't make a conditional
+		 undef unconditional this way either.  */
+	      if (ssa_name_maybe_undef_p (val))
+		return false;
 	      if (!add_dependency (val, lim_data, loop, false))
 		return false;
 	      def_data = get_lim_data (SSA_NAME_DEF_STMT (val));
