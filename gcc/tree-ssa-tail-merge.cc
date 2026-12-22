@@ -208,6 +208,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "tree-cfgcleanup.h"
 #include "tree-ssa.h"
 #include "gimple-match.h"
+#include "attribs.h"
 
 const int ignore_edge_flags = EDGE_DFS_BACK | EDGE_EXECUTABLE;
 
@@ -1148,6 +1149,15 @@ gimple_equal_p (same_succ *same_succ, gimple *s1, gimple *s2)
       if (!gimple_call_same_target_p (s1, s2))
 	return false;
 
+      /* The same function pointer can be called as functions of different
+	 types, which can differ in how they are called.  */
+      if (!gimple_call_internal_p (s1)
+	  && (!types_compatible_p (gimple_call_fntype (s1),
+				   gimple_call_fntype (s2))
+	      || comp_type_attributes (gimple_call_fntype (s1),
+				       gimple_call_fntype (s2)) != 1))
+	return false;
+
       t1 = gimple_call_chain (s1);
       t2 = gimple_call_chain (s2);
       if (!gimple_operand_equal_value_p (t1, t2))
@@ -1161,6 +1171,11 @@ gimple_equal_p (same_succ *same_succ, gimple *s1, gimple *s2)
 	  t1 = gimple_call_arg (s1, i);
 	  t2 = gimple_call_arg (s2, i);
 	  if (!gimple_operand_equal_value_p (t1, t2))
+	    return false;
+
+	  /* Constants are equal if their values are, even if their types
+	     differ, but how an argument is passed depends on its type.  */
+	  if (!types_compatible_p (TREE_TYPE (t1), TREE_TYPE (t2)))
 	    return false;
 	}
 
