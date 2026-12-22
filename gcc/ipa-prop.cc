@@ -4776,6 +4776,38 @@ jfunc_points_to_readonly_memory_p (ipa_node_params *new_root_info,
   return val && ipa_points_to_readonly_memory_p (val);
 }
 
+/* The pass-through ITEM of an aggregate jump function describes a value that a
+   function gets from its parameter of type PARM_TYPE.  Return true if ITEM can
+   describe that value in terms of the argument itself, which has type ARG_TYPE
+   in the caller.  The conversion to PARM_TYPE is lost then.  */
+
+static bool
+ipa_agg_item_skips_parm_type_p (const ipa_agg_jf_item *item, tree parm_type,
+				tree arg_type)
+{
+  if (useless_type_conversion_p (parm_type, arg_type))
+    return true;
+
+  /* An operation has to be done in PARM_TYPE.  */
+  if (item->value.pass_through.operation != NOP_EXPR
+      || !INTEGRAL_TYPE_P (item->type)
+      || !INTEGRAL_TYPE_P (parm_type)
+      || !INTEGRAL_TYPE_P (arg_type))
+    return false;
+
+  /* If the conversion to PARM_TYPE can change the value, such as a negative int
+     that becomes an unsigned int, then a wider type of the item shows that.  A
+     narrowing conversion never does, since jump functions only look through one
+     when the value fits.  */
+  if (TYPE_UNSIGNED (parm_type) != TYPE_UNSIGNED (arg_type)
+      && (TYPE_PRECISION (parm_type) == TYPE_PRECISION (arg_type)
+	  || (TYPE_PRECISION (parm_type) > TYPE_PRECISION (arg_type)
+	      && !TYPE_UNSIGNED (arg_type))))
+    return TYPE_PRECISION (item->type) <= TYPE_PRECISION (parm_type);
+
+  return true;
+}
+
 /* Update the jump functions associated with call graph edge E when the call
    graph edge CS is being inlined, assuming that E->caller is already (possibly
    indirectly) inlined into CS->callee and that E has not been inlined.  */
@@ -4951,15 +4983,19 @@ update_jump_functions_after_inlining (struct cgraph_edge *cs,
 			       && item->value.pass_through.operation == NOP_EXPR
 			       && ipa_jf_pass_through_unknown_offset_p (src))))
 		{
+		  int formal_id = ipa_get_jf_pass_through_formal_id (src);
+
 		  if (item->jftype == IPA_JF_PASS_THROUGH
-		      || !item->value.load_agg.by_ref
-		      || src->value.pass_through.agg_preserved
-		      || jfunc_points_to_readonly_memory_p
-			   (new_inline_root_info, old_inline_root_info,
-			    src, dst_fid))
+		      ? ipa_agg_item_skips_parm_type_p
+			  (item, ipa_get_type (old_inline_root_info, dst_fid),
+			   ipa_get_type (new_inline_root_info, formal_id))
+		      : (!item->value.load_agg.by_ref
+			 || src->value.pass_through.agg_preserved
+			 || jfunc_points_to_readonly_memory_p
+			      (new_inline_root_info, old_inline_root_info,
+			       src, dst_fid)))
 		    {
-		      item->value.pass_through.formal_id
-			= src->value.pass_through.formal_id;
+		      item->value.pass_through.formal_id = formal_id;
 		      if (item->jftype == IPA_JF_PASS_THROUGH
 			  && item->value.pass_through.operation == NOP_EXPR
 			  && ipa_jf_pass_through_unknown_offset_p (src))
