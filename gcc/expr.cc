@@ -10831,8 +10831,16 @@ expand_expr_real_2 (const_sepops ops, rtx target, machine_mode tmode,
       if (TYPE_UNSIGNED (TREE_TYPE (treeop0)))
 	return op0;
 
-      return expand_abs (mode, op0, target, unsignedp,
+      temp = expand_abs (mode, op0, target, unsignedp,
 			 safe_from_p (target, treeop0, 1));
+
+      /* If overflow wraps, the absolute value of the lowest number is that
+	 number again, but MODE can have enough bits for a positive one.  */
+      if (code == ABS_EXPR
+	  && INTEGRAL_TYPE_P (type)
+	  && TYPE_OVERFLOW_WRAPS (type))
+	return REDUCE_BIT_FIELD (temp);
+      return temp;
 
     case MAX_EXPR:
     case MIN_EXPR:
