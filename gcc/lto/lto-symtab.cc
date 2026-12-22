@@ -1003,6 +1003,19 @@ lto_symtab_merge_symbols_1 (symtab_node *prevailing)
   return;
 }
 
+/* Return true if the linker resolved NODE to another definition than the one in
+   the file that NODE comes from.  It can be in an object file without LTO
+   bytecode, in a shared library, or in another file with bytecode.  */
+
+static bool
+preempted_outside_ir_p (symtab_node *node)
+{
+  return (node->resolution == LDPR_PREEMPTED_REG
+	  || node->resolution == LDPR_RESOLVED_IR
+	  || node->resolution == LDPR_RESOLVED_EXEC
+	  || node->resolution == LDPR_RESOLVED_DYN);
+}
+
 /* Merge cgraph nodes according to the symbol merging done by
    lto_symtab_merge_decls.  */
 
@@ -1044,17 +1057,17 @@ lto_symtab_merge_symbols (void)
 	     of the definition.  */
 	  if (node->analyzed
 	      && !DECL_EXTERNAL (node->decl)
-	      && (node->resolution == LDPR_PREEMPTED_REG
-		  || node->resolution == LDPR_RESOLVED_IR
-		  || node->resolution == LDPR_RESOLVED_EXEC
-		  || node->resolution == LDPR_RESOLVED_DYN))
+	      && preempted_outside_ir_p (node))
 	    {
 	      /* If alias to local symbol was preempted by external definition,
-		 we know it is not pointing to the local symbol.  Remove it.  */
+		 we know it is not pointing to the local symbol.  Remove it.
+		 Keep an alias whose target got preempted along with it, as in
+		 a comdat group, unless the replacement can be different.  */
 	      if (node->alias
 		  && !node->weakref
 		  && !node->transparent_alias
-		  && node->get_alias_target ()->binds_to_current_def_p ())
+		  && (!preempted_outside_ir_p (node->get_alias_target ())
+		      || node->get_availability () <= AVAIL_INTERPOSABLE))
 		{
 		  node->alias = false;
 		  node->remove_all_references ();
