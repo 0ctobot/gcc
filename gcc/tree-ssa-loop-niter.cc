@@ -2372,17 +2372,23 @@ shifted_range_nonzero_p (loop_p loop, tree src,
    modification count:
    src precision - c[lt]z (src)
 
- */
+   The checked bit can be clear again one iteration after it is set.  The loop
+   therefore only ends when the bit is set if the test is executed on every
+   iteration, as indicated by EVERY_ITERATION.  */
 
 static bool
 number_of_iterations_cltz (loop_p loop, const_edge exit,
 			   enum tree_code code,
-			   class tree_niter_desc *niter)
+			   class tree_niter_desc *niter,
+			   bool every_iteration)
 {
   bool modify_before_test = true;
   HOST_WIDE_INT max;
   int checked_bit;
   tree iv_2;
+
+  if (!every_iteration)
+    return false;
 
   /* Check that condition for staying inside the loop is like
      if (iv == 0).  */
@@ -2764,15 +2770,19 @@ number_of_iterations_cltz_complement (loop_p loop, const_edge exit,
    latch executions will be one less than this number.
 
    If we recognise the pattern, then we update niter accordingly, and return
-   true.  */
+   true.
+
+   EVERY_ITERATION is true if the test is executed on every iteration.  */
 
 static bool
 number_of_iterations_bitcount (loop_p loop, const_edge exit,
 			       enum tree_code code,
-			       class tree_niter_desc *niter)
+			       class tree_niter_desc *niter,
+			       bool every_iteration)
 {
   return (number_of_iterations_popcount (loop, exit, code, niter)
-	  || number_of_iterations_cltz (loop, exit, code, niter)
+	  || number_of_iterations_cltz (loop, exit, code, niter,
+					 every_iteration)
 	  || number_of_iterations_cltz_complement (loop, exit, code, niter));
 }
 
@@ -3305,7 +3315,7 @@ number_of_iterations_exit_assumptions (class loop *loop, const_edge exit,
       break;
 
     case EQ_EXPR:
-      return number_of_iterations_cltz (loop, exit, code, niter);
+      return number_of_iterations_cltz (loop, exit, code, niter, safe);
 
     default:
       return false;
@@ -3322,7 +3332,7 @@ number_of_iterations_exit_assumptions (class loop *loop, const_edge exit,
   tree iv0_niters = NULL_TREE;
   if (!simple_iv_with_niters (loop, loop_containing_stmt (stmt),
 			      op0, &iv0, safe ? &iv0_niters : NULL, false))
-    return number_of_iterations_bitcount (loop, exit, code, niter);
+    return number_of_iterations_bitcount (loop, exit, code, niter, safe);
   tree iv1_niters = NULL_TREE;
   if (!simple_iv_with_niters (loop, loop_containing_stmt (stmt),
 			      op1, &iv1, safe ? &iv1_niters : NULL, false))
