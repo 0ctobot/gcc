@@ -6554,6 +6554,8 @@ type_cache_hasher::equal (type_hash *a, type_hash *b)
 	 and we need to differentiate between arrays created by different
 	 front-ends or middle-end created arrays.  */
       return (TYPE_DOMAIN (a->type) == TYPE_DOMAIN (b->type)
+	      && (TYPE_REVERSE_STORAGE_ORDER (a->type)
+		  == TYPE_REVERSE_STORAGE_ORDER (b->type))
 	      && (AGGREGATE_TYPE_P (TREE_TYPE (a->type))
 		  || (TYPE_TYPELESS_STORAGE (a->type)
 		      == TYPE_TYPELESS_STORAGE (b->type))));

@@ -7486,13 +7486,15 @@ complete_array_type (tree *ptype, tree initial_value, bool do_default)
   hashval_t hashcode = type_hash_canon_hash (main_type);
   main_type = type_hash_canon (hashcode, main_type);
 
-  /* Fix the canonical type.  */
+  /* Fix the canonical type.  An array with reverse storage order stays its own
+     canonical type since build_array_type can't make one.  */
   if (TYPE_STRUCTURAL_EQUALITY_P (TREE_TYPE (main_type))
       || TYPE_STRUCTURAL_EQUALITY_P (TYPE_DOMAIN (main_type)))
     gcc_assert (TYPE_STRUCTURAL_EQUALITY_P (main_type));
-  else if (TYPE_CANONICAL (TREE_TYPE (main_type)) != TREE_TYPE (main_type)
-	   || (TYPE_CANONICAL (TYPE_DOMAIN (main_type))
-	       != TYPE_DOMAIN (main_type)))
+  else if (!TYPE_REVERSE_STORAGE_ORDER (main_type)
+	   && (TYPE_CANONICAL (TREE_TYPE (main_type)) != TREE_TYPE (main_type)
+	       || (TYPE_CANONICAL (TYPE_DOMAIN (main_type))
+		   != TYPE_DOMAIN (main_type))))
     TYPE_CANONICAL (main_type)
       = build_array_type (TYPE_CANONICAL (TREE_TYPE (main_type)),
 			  TYPE_CANONICAL (TYPE_DOMAIN (main_type)),
