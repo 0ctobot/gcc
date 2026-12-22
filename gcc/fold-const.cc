@@ -6732,11 +6732,11 @@ extract_muldiv_1 (tree t, tree c, enum tree_code code, tree wide_type)
 	      || (code != MULT_EXPR
 		  && (TYPE_UNSIGNED (ctype)
 		      != TYPE_UNSIGNED (TREE_TYPE (op0))))
-	      /* ... or has undefined overflow while the converted to
-		 type has not, we cannot do the operation in the inner type
-		 as that would introduce undefined overflow.  */
-	      || (TYPE_OVERFLOW_UNDEFINED (TREE_TYPE (op0))
-		  && !TYPE_OVERFLOW_UNDEFINED (type))))
+	      /* ... or has undefined or trapping overflow while the converted
+		 to type has not, we cannot do the operation in the inner type
+		 as that would introduce such an overflow.  */
+	      || (!TYPE_OVERFLOW_WRAPS (TREE_TYPE (op0))
+		  && TYPE_OVERFLOW_WRAPS (type))))
 	break;
 
       /* Pass the constant down and see if we can make a simplification.  If
