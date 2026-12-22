@@ -3155,6 +3155,7 @@ cselib_record_sets (rtx_insn *insn)
   int n_sets_before_autoinc;
   int n_strict_low_parts = 0;
   struct cselib_record_autoinc_data data;
+  bool clobbers_mem = false;
 
   rtx body = PATTERN (insn);
   if (GET_CODE (body) == COND_EXEC)
@@ -3184,6 +3185,8 @@ cselib_record_sets (rtx_insn *insn)
 	      sets[n_sets].dest = SET_DEST (x);
 	      n_sets++;
 	    }
+	  else if (GET_CODE (x) == CLOBBER && MEM_P (XEXP (x, 0)))
+	    clobbers_mem = true;
 	}
     }
 
@@ -3220,9 +3223,17 @@ cselib_record_sets (rtx_insn *insn)
 	  || (MEM_P (dest) && cselib_record_memory))
         {
 	  rtx src = sets[i].src;
-	  if (cond)
-	    src = gen_rtx_IF_THEN_ELSE (GET_MODE (dest), cond, src, dest);
-	  sets[i].src_elt = cselib_lookup (src, GET_MODE (dest), 1, VOIDmode);
+	  /* An asm with a "memory" clobber can read memory that isn't among its
+	     operands, so the same asm can give another result later.  */
+	  if (clobbers_mem && GET_CODE (src) == ASM_OPERANDS)
+	    sets[i].src_elt = 0;
+	  else
+	    {
+	      if (cond)
+		src = gen_rtx_IF_THEN_ELSE (GET_MODE (dest), cond, src, dest);
+	      sets[i].src_elt = cselib_lookup (src, GET_MODE (dest), 1,
+					       VOIDmode);
+	    }
 	  if (MEM_P (dest))
 	    {
 	      machine_mode address_mode = get_address_mode (dest);
