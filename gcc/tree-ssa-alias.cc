@@ -4479,6 +4479,147 @@ walk_aliased_vdefs (ao_ref *ref, tree vdef,
   return ret;
 }
 
+/* Add to DECLS the local variables whose address OP can be derived from
+   according to the definitions of SSA names and, if VALUEIZE isn't NULL, those
+   of the values that it returns for them.  Return false if there are too many
+   definitions to look at.  */
+
+static bool
+collect_address_bases (tree op, tree (*valueize) (tree), hash_set<tree> &decls)
+{
+  auto_vec<tree, 16> worklist;
+  auto_bitmap visited;
+  int cnt = 0;
+
+  worklist.safe_push (op);
+  while (!worklist.is_empty ())
+    {
+      op = worklist.pop ();
+      if (TREE_CODE (op) == REALPART_EXPR
+	  || TREE_CODE (op) == IMAGPART_EXPR
+	  || TREE_CODE (op) == BIT_FIELD_REF
+	  || TREE_CODE (op) == VIEW_CONVERT_EXPR)
+	op = TREE_OPERAND (op, 0);
+
+      if (TREE_CODE (op) == ADDR_EXPR)
+	{
+	  tree base = get_base_address (TREE_OPERAND (op, 0));
+	  if (base && VAR_P (base) && !is_global_var (base))
+	    decls.add (base);
+	  /* &p_1->f is derived from p_1.  */
+	  else if (base
+		   && (TREE_CODE (base) == MEM_REF
+		       || TREE_CODE (base) == TARGET_MEM_REF))
+	    for (int i = 0; i < TREE_OPERAND_LENGTH (base); i++)
+	      if (tree t = TREE_OPERAND (base, i))
+		worklist.safe_push (t);
+	}
+      else if (TREE_CODE (op) == CONSTRUCTOR)
+	{
+	  unsigned i;
+	  tree elt;
+	  FOR_EACH_CONSTRUCTOR_VALUE (CONSTRUCTOR_ELTS (op), i, elt)
+	    worklist.safe_push (elt);
+	}
+      else if (TREE_CODE (op) == SSA_NAME
+	       && bitmap_set_bit (visited, SSA_NAME_VERSION (op)))
+	{
+	  if (++cnt > param_sccvn_max_alias_queries_per_access)
+	    return false;
+
+	  if (valueize)
+	    worklist.safe_push (valueize (op));
+
+	  gimple *def = SSA_NAME_DEF_STMT (op);
+	  if (gphi *phi = dyn_cast <gphi *> (def))
+	    for (unsigned i = 0; i < gimple_phi_num_args (phi); i++)
+	      worklist.safe_push (gimple_phi_arg_def (phi, i));
+	  else if (is_gimple_assign (def))
+	    for (unsigned i = 1; i < gimple_num_ops (def); i++)
+	      worklist.safe_push (gimple_op (def, i));
+	  /* A const or pure call can return a pointer derived from one of its
+	     arguments.  */
+	  else if (is_gimple_call (def)
+		   && (gimple_call_flags (def) & (ECF_CONST | ECF_PURE)))
+	    for (unsigned i = 0; i < gimple_call_num_args (def); i++)
+	      worklist.safe_push (gimple_call_arg (def, i));
+	}
+    }
+  return true;
+}
+
+/* What find_ended_scope looks for: the end of the scope of one of DECLS between
+   STORE and the last store to the same memory.  */
+
+struct ended_scope_data
+{
+  gimple *store;
+  hash_set<tree> decls;
+  bool found;
+};
+
+/* Callback for walk_aliased_vdefs.  Set FOUND in DATA_ if the statement that
+   defines VDEF ends the scope of one of the variables.  */
+
+static bool
+find_ended_scope (ao_ref *, tree vdef, void *data_)
+{
+  ended_scope_data *data = (ended_scope_data *) data_;
+  gimple *def = SSA_NAME_DEF_STMT (vdef);
+  if (gimple_clobber_p (def))
+    {
+      if (data->decls.contains (gimple_assign_lhs (def)))
+	data->found = true;
+      return data->found;
+    }
+
+  tree lhs = gimple_get_lhs (def);
+  return (def == data->store
+	  || (lhs && operand_equal_p (lhs, gimple_assign_lhs (data->store))));
+}
+
+/* Return true if STORE stores the address of a variable whose scope has ended
+   since the last store to the same memory.  Such a store has to stay even if
+   the memory already holds the address, as in the second iteration of an
+   unrolled loop that declares v and w in its body:
+
+     p[0] = &v;
+     p[1] = &w;
+     *p[i] = 1;
+     v = {CLOBBER};
+     w = {CLOBBER};
+     p[0] = &v;
+     p[1] = &w;
+     *p[i] = 2;
+
+   The second pair of stores doesn't change p, but it's what shows that v and w
+   are alive again.  The last statement accesses one of them without mentioning
+   it, and add_scope_conflicts in cfgexpand.cc goes by such mentions.  Without
+   the stores, both variables would look dead there, and a variable that's alive
+   at the same time could get the stack slot of one of them.
+
+   A pass that compares values rather than operands has to pass a VALUEIZE that
+   maps an SSA name to its value, since the address can come from a load that
+   only the pass can see through.  */
+
+bool
+store_starts_lifetime_p (gimple *store, tree (*valueize) (tree))
+{
+  ended_scope_data data;
+  data.store = store;
+  data.found = false;
+  if (!collect_address_bases (gimple_assign_rhs1 (store), valueize,
+			      data.decls))
+    return true;
+  if (data.decls.is_empty ())
+    return false;
+
+  int res = walk_aliased_vdefs (NULL, gimple_vuse (store), find_ended_scope,
+				&data, NULL, NULL,
+				param_sccvn_max_alias_queries_per_access);
+  return res == -1 || data.found;
+}
+
 /* Verify validity of the fnspec string.
    See attr-fnspec.h for details.  */
 

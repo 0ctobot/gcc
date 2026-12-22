@@ -2294,7 +2294,8 @@ dom_opt_dom_walker::optimize_stmt (basic_block bb, gimple_stmt_iterator *si,
 	      && operand_equal_p (rhs, cached_lhs, 0)
 	      && refs_same_for_tbaa_p (elt->expr ()->kind == EXPR_SINGLE
 				       ? elt->expr ()->ops.single.rhs
-				       : NULL_TREE, lhs))
+				       : NULL_TREE, lhs)
+	      && !store_starts_lifetime_p (stmt))
 	    {
 	      basic_block bb = gimple_bb (stmt);
 	      unlink_stmt_vdef (stmt);

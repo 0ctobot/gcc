@@ -171,6 +171,8 @@ extern int walk_aliased_vdefs (ao_ref *, tree,
 			       void *, bitmap *,
 			       bool *function_entry_reached = NULL,
 			       unsigned int limit = 0);
+extern bool store_starts_lifetime_p (gimple *,
+				     tree (*valueize) (tree) = NULL);
 extern void dump_alias_info (FILE *);
 extern void debug_alias_info (void);
 extern void dump_points_to_solution (FILE *, const pt_solution *);

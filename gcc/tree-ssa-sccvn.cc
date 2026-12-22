@@ -7810,7 +7810,9 @@ eliminate_dom_walker::eliminate_stmt (basic_block b, gimple_stmt_iterator *gsi)
 	      && ((vnresult->set == set
 		   || alias_set_subset_of (set, vnresult->set))
 		  && (vnresult->base_set == base_set
-		      || alias_set_subset_of (base_set, vnresult->base_set))))
+		      || alias_set_subset_of (base_set, vnresult->base_set)))
+	      && !store_starts_lifetime_p (stmt, [] (tree name)
+						 { return SSA_VAL (name); }))
 	    {
 	      if (dump_file && (dump_flags & TDF_DETAILS))
 		{
