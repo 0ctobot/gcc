@@ -943,6 +943,7 @@ lto_symtab_merge_symbols_1 (symtab_node *prevailing)
 {
   symtab_node *e;
   symtab_node *next;
+  auto_vec<symtab_node *> kept;
 
   prevailing->decl->decl_with_vis.symtab_node = prevailing;
 
@@ -972,9 +973,20 @@ lto_symtab_merge_symbols_1 (symtab_node *prevailing)
 	  else if (varpool_node *ve = dyn_cast <varpool_node *> (e))
 	    lto_varpool_replace_node (ve, dyn_cast<varpool_node *> (to));
 	}
+      else
+	kept.safe_push (e);
+    }
+
+  /* A node above can pass a weakref on to one that's kept.  Nested transparent
+     aliases aren't permitted, so resolve the nodes that are kept only now,
+     which makes such a weakref an alias of PREVAILING as well.  */
+  for (symtab_node *e : kept)
+    {
+      cgraph_node *ce = dyn_cast <cgraph_node *> (e);
+
       /* Watch out for duplicated symbols for a given declaration.  */
-      else if (!e->transparent_alias
-	       || !e->definition || e->get_alias_target () != to)
+      if (!e->transparent_alias
+	  || !e->definition || e->get_alias_target () != e)
 	{
 	  /* We got a new declaration we do not want to merge.  In this case
 	     get rid of the existing definition and create a transparent
