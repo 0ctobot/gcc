@@ -449,6 +449,15 @@ sem_item::compare_symbol_references (
 
   if (!compare_referenced_symbol_properties (node, n1, n2, address))
     return false;
+
+  /* Two names of a variable that can be written must also refer to the same
+     object when only its value matters.  That they're defined together here
+     isn't enough since a copy relocation of the exported name can still
+     separate it from a static alias.  */
+  if (!address && is_a <varpool_node *> (n1))
+    address = (!as_a <varpool_node *> (n1)->ctor_useable_for_folding_p ()
+	       || !as_a <varpool_node *> (n2)->ctor_useable_for_folding_p ());
+
   if (address && n1->equal_address_to (n2) == 1)
     return true;
   if (!address && n1->semantically_equivalent_p (n2))
