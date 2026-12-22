@@ -377,6 +377,18 @@ find_var_scev_info (basic_block instantiated_below, tree var,
 }
 
 
+/* The cached information about an SSA name that was instantiated for the loop
+   with number EVOLUTION_LOOP, or -1 if there was no evolution loop.  CHREC is
+   only valid for this evolution loop.  For example, a name that changes in an
+   inner loop has an evolution when it's instantiated for the inner loop, but
+   has its value after the inner loop when it's instantiated for the outer
+   loop.  */
+
+struct instantiated_scev_info : scev_info_str
+{
+  int evolution_loop;
+};
+
 /* Hashtable helpers for a temporary hash-table used when
    analyzing a scalar evolution, instantiating a CHREC or
    resolving mixers.  */
@@ -385,7 +397,7 @@ class instantiate_cache_type
 {
 public:
   htab_t map;
-  vec<scev_info_str> entries;
+  vec<instantiated_scev_info> entries;
 
   instantiate_cache_type () : map (NULL), entries (vNULL) {}
   ~instantiate_cache_type ();
@@ -2354,13 +2366,22 @@ analyze_scalar_evolution_in_loop (class loop *wrto_loop, class loop *use_loop,
 }
 
 
+/* Computes a hash function for the instantiated name ELT.  */
+
+static inline hashval_t
+hash_instantiated_scev_info (instantiated_scev_info *elt)
+{
+  return iterative_hash_hashval_t (elt->evolution_loop,
+				   scev_info_hasher::hash (elt));
+}
+
 /* Computes a hash function for database element ELT.  */
 
 static inline hashval_t
 hash_idx_scev_info (const void *elt_)
 {
   unsigned idx = ((size_t) elt_) - 2;
-  return scev_info_hasher::hash (&global_cache->entries[idx]);
+  return hash_instantiated_scev_info (&global_cache->entries[idx]);
 }
 
 /* Compares database elements E1 and E2.  */
@@ -2369,15 +2390,19 @@ static inline int
 eq_idx_scev_info (const void *e1, const void *e2)
 {
   unsigned idx1 = ((size_t) e1) - 2;
-  return scev_info_hasher::equal (&global_cache->entries[idx1],
-				  (const scev_info_str *) e2);
+  const instantiated_scev_info *elt1 = &global_cache->entries[idx1];
+  const instantiated_scev_info *elt2 = (const instantiated_scev_info *) e2;
+  return (scev_info_hasher::equal (elt1, elt2)
+	  && elt1->evolution_loop == elt2->evolution_loop);
 }
 
-/* Returns from CACHE the slot number of the cached chrec for NAME.  */
+/* Returns from CACHE the slot number of the cached chrec for NAME, instantiated
+   below INSTANTIATE_BELOW for EVOLUTION_LOOP.  */
 
 static unsigned
 get_instantiated_value_entry (instantiate_cache_type &cache,
-			      tree name, edge instantiate_below)
+			      tree name, edge instantiate_below,
+			      class loop *evolution_loop)
 {
   if (!cache.map)
     {
@@ -2385,11 +2410,13 @@ get_instantiated_value_entry (instantiate_cache_type &cache,
       cache.entries.create (10);
     }
 
-  scev_info_str e;
+  instantiated_scev_info e;
   e.name_version = SSA_NAME_VERSION (name);
   e.instantiated_below = instantiate_below->dest->index;
+  e.evolution_loop = evolution_loop ? evolution_loop->num : -1;
   void **slot = htab_find_slot_with_hash (cache.map, &e,
-					  scev_info_hasher::hash (&e), INSERT);
+					  hash_instantiated_scev_info (&e),
+					  INSERT);
   if (!*slot)
     {
       e.chrec = chrec_not_analyzed_yet;
@@ -2475,7 +2502,8 @@ instantiate_scev_name (edge instantiate_below,
      | a_2 -> {0, +, 1, +, a_2}_1  */
 
   unsigned si = get_instantiated_value_entry (*global_cache,
-					      chrec, instantiate_below);
+					      chrec, instantiate_below,
+					      evolution_loop);
   if (global_cache->get (si) != chrec_not_analyzed_yet)
     return global_cache->get (si);
 
