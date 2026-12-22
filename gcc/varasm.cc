@@ -5458,7 +5458,12 @@ output_constant (tree exp, unsigned HOST_WIDE_INT size, unsigned int align,
   unsigned HOST_WIDE_INT thissize;
   rtx cst;
 
-  if (size == 0 || flag_syntax_only)
+  if (flag_syntax_only)
+    return size;
+
+  /* The size of a struct or union doesn't include the data of a flexible array
+     member, which can be all there is.  */
+  if (size == 0 && !flexible_array_data_end (exp))
     return size;
 
   /* See if we're trying to initialize a pointer in a non-default mode
