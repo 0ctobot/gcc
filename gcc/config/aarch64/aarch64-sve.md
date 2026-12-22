@@ -10418,8 +10418,16 @@
 )
 
 ;; Unpredicated predicate IOR tree reductions.
-;; We need to make sure the results are in the CC flags, so execute a ptest
-;; on the same predicate.
+;; We need to make sure the results are in the CC flags, so execute a ptest.
+;; Only the lowest bit of each lane counts.  The other bits of a lane that's
+;; wider than a byte can be set too, e.g., by a comparison of narrower elements,
+;; so the governing predicate has to mask them out:
+;;
+;;   ptrue   p3.d, all
+;;   ptest   p3, p0.b
+;;   cset    w0, any
+;;
+;; With byte lanes, the predicate can govern itself:
 ;;
 ;;   ptest   p0, p0.b
 ;;   cset    w0, any
@@ -10430,11 +10438,18 @@
 		    UNSPEC_IORV))]
   "TARGET_SVE"
   {
-    rtx ptrue = lowpart_subreg (VNx16BImode, operands[1], <MODE>mode);
-    emit_insn (
-      gen_aarch64_ptest<mode> (ptrue, operands[1],
-			       gen_int_mode (SVE_MAYBE_NOT_PTRUE, SImode),
-			       operands[1]));
+    rtx gp = operands[1];
+    rtx cast_gp = operands[1];
+    int hint = SVE_MAYBE_NOT_PTRUE;
+    if (<data_bytes> > 1)
+      {
+	gp = force_reg (VNx16BImode, aarch64_ptrue_all (<data_bytes>));
+	cast_gp = gen_lowpart (<MODE>mode, gp);
+	hint = SVE_KNOWN_PTRUE;
+      }
+    emit_insn (gen_aarch64_ptest<mode> (gp, cast_gp,
+					gen_int_mode (hint, SImode),
+					operands[1]));
     rtx cc_reg = gen_rtx_REG (CC_NZCmode, CC_REGNUM);
     rtx cmp = gen_rtx_fmt_ee (NE, SImode, cc_reg, const0_rtx);
     rtx tmp = gen_reg_rtx (SImode);
