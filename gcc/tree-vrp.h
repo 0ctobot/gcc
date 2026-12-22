@@ -33,6 +33,6 @@ extern tree find_case_label_range (gswitch *, const irange *vr);
 extern bool find_case_label_index (gswitch *, size_t, tree, size_t *);
 extern bool overflow_comparison_p (tree_code, tree, tree, tree *);
 
-extern bool unconditional_range_p (tree, gimple *);
+extern bool range_holds_at_def_p (tree, gimple *);
 
 #endif /* GCC_TREE_VRP_H */

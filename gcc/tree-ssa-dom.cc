@@ -1323,11 +1323,7 @@ dom_opt_dom_walker::set_global_ranges_from_unreachable_edges (basic_block bb)
   value_range r;
   FOR_EACH_GORI_EXPORT_NAME (m_ranger->gori_ssa (), pred_e->src, name)
     if (all_uses_feed_or_dominated_by_stmt (name, stmt)
-	// The condition must post-dominate the definition point.
-	&& (SSA_NAME_IS_DEFAULT_DEF (name)
-	    ? unconditional_range_p (name, stmt)
-	    : (gimple_bb (SSA_NAME_DEF_STMT (name))
-	       == pred_e->src)))
+	&& range_holds_at_def_p (name, stmt))
       {
 	r.set_range_class (TREE_TYPE (name));
 	if (m_ranger->range_on_edge (r, pred_e, name)

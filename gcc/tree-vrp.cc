@@ -37,6 +37,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "cfganal.h"
 #include "gimple-iterator.h"
 #include "tree-cfg.h"
+#include "tree-eh.h"
 #include "tree-ssa-loop-manip.h"
 #include "tree-ssa-loop-niter.h"
 #include "tree-into-ssa.h"
@@ -187,7 +188,7 @@ path_around_p (basic_block from, basic_block to, class loop *loop)
 // which takes that no path from the definition of NAME leads around COND and
 // then joins a path through COND.
 
-bool
+static bool
 unconditional_range_p (tree name, gimple *cond)
 {
   basic_block bb = gimple_bb (cond);
@@ -207,6 +208,31 @@ unconditional_range_p (tree name, gimple *cond)
       bb = loop->header;
     }
   return !path_around_p (def_bb, bb, NULL);
+}
+
+// Return true if the range that NAME has below COND can become global before
+// the last VRP pass.  Later passes can still find another computation of the
+// same value above COND and replace it with NAME.  The range therefore has to
+// hold right at the definition of NAME, which takes that COND is always reached
+// from there.  A parameter isn't computed and doesn't get new uses above COND.
+
+bool
+range_holds_at_def_p (tree name, gimple *cond)
+{
+  if (SSA_NAME_IS_DEFAULT_DEF (name))
+    return unconditional_range_p (name, cond);
+
+  gimple *def_stmt = SSA_NAME_DEF_STMT (name);
+  if (gimple_bb (def_stmt) != gimple_bb (cond))
+    return false;
+  for (gimple_stmt_iterator gsi = gsi_for_stmt (cond);
+       !gsi_end_p (gsi) && gsi_stmt (gsi) != def_stmt;
+       gsi_prev (&gsi))
+    // For example, a call may not return, and a pure one can still throw.
+    if (gimple_has_side_effects (gsi_stmt (gsi))
+	|| stmt_could_throw_p (cfun, gsi_stmt (gsi)))
+      return false;
+  return true;
 }
 
 // Return true if NAME is only used to compute COND.  Once COND is gone, nothing
@@ -341,7 +367,7 @@ remove_unreachable::handle_early (gimple *s, edge e)
   // The range of each export has to hold on every path that matters, except if
   // the export is only used for the condition, which is removed below.
   FOR_EACH_GORI_EXPORT_NAME (m_ranger.gori_ssa (), e->src, name)
-    if (!only_feeds_cond_p (name, s) && !unconditional_range_p (name, s))
+    if (!only_feeds_cond_p (name, s) && !range_holds_at_def_p (name, s))
       return;
 
   // Exporting a global range due to a __builtin_unreachable may cause the
