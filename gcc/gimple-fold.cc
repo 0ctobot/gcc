@@ -4255,6 +4255,10 @@ clear_padding_flush (clear_padding_struct *buf, bool full)
   if (!full)
     end = ((end - clear_padding_unit - 1) / clear_padding_unit
 	   * clear_padding_unit);
+  else
+    /* A whole word may get accessed at the end, so there has to be a mask for
+       all of its bytes.  Don't clear anything in the ones past the end.  */
+    memset (buf->buf + end, 0, -end % UNITS_PER_WORD);
   size_t padding_bytes = buf->padding_bytes;
   if (buf->union_ptr)
     {
