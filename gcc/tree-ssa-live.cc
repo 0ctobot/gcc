@@ -1429,16 +1429,14 @@ call_result_outlives_arg_p (tree fndecl, gcall *c, unsigned i)
 
 /* Returns the filled in cache for NAME.
    This will fill in the cache if it does not exist already.
-   Returns an empty for ssa names that can't contain pointers
-   (only integral types and pointer types will contain pointers).  */
+   Returns an empty for ssa names that can't contain pointers.  */
 
 const_bitmap
 vars_ssa_cache::operator() (tree name)
 {
   gcc_assert (TREE_CODE (name) == SSA_NAME);
 
-  if (!POINTER_TYPE_P (TREE_TYPE (name))
-      && !ANY_INTEGRAL_TYPE_P (TREE_TYPE (name)))
+  if (!may_be_address_p (name))
     return empty;
 
   if (exists (name))
@@ -1477,8 +1475,7 @@ vars_ssa_cache::operator() (tree name)
       if (TREE_CODE (use) != SSA_NAME)
 	continue;
 
-      if (!POINTER_TYPE_P (TREE_TYPE (use))
-	  && !ANY_INTEGRAL_TYPE_P (TREE_TYPE (use)))
+      if (!may_be_address_p (use))
 	continue;
 
       /* Mark the old ssa name needs to be update from the use. */
@@ -1566,6 +1563,146 @@ vars_ssa_cache::operator() (tree name)
   return vars_ssa_caches[SSA_NAME_VERSION (name)].bmap;
 }
 
+/* Return true if DEF is an AND that only keeps bits of a page offset.  */
+
+static bool
+low_bits_p (gimple *def)
+{
+  return (is_gimple_assign (def)
+	  && gimple_assign_rhs_code (def) == BIT_AND_EXPR
+	  && TREE_CODE (gimple_assign_rhs2 (def)) == INTEGER_CST
+	  && wi::ltu_p (wi::to_wide (gimple_assign_rhs2 (def)), 4096));
+}
+
+/* Follow the address or integer NAME back through conversions and offsets, and
+   return what it comes from.  Stop at the sum of two variable integers, since
+   either of them can be the address.
+
+   If LOW_BITS is true, only the low bits of NAME are of interest.  In that
+   case, also follow a negation, a multiplication by a constant, and other
+   operations where the low bits of the result only depend on the low bits of
+   the operand.  Also stop at a variable offset of a pointer then, since any
+   part of another address can be in its low bits.  */
+
+static tree
+address_origin (tree name, bool low_bits = false)
+{
+  while (true)
+    {
+      if (TREE_CODE (name) == ADDR_EXPR)
+	{
+	  tree base = get_base_address (TREE_OPERAND (name, 0));
+	  if (low_bits
+	      || !base
+	      || (TREE_CODE (base) != MEM_REF
+		  && TREE_CODE (base) != TARGET_MEM_REF))
+	    return name;
+	  name = TREE_OPERAND (base, 0);
+	}
+      if (TREE_CODE (name) != SSA_NAME)
+	return name;
+
+      gassign *def = dyn_cast <gassign *> (SSA_NAME_DEF_STMT (name));
+      if (!def)
+	return name;
+      switch (gimple_assign_rhs_code (def))
+	{
+	CASE_CONVERT:
+	case SSA_NAME:
+	case ADDR_EXPR:
+	  break;
+	case POINTER_PLUS_EXPR:
+	  if (!low_bits)
+	    break;
+	  gcc_fallthrough ();
+	case PLUS_EXPR:
+	  if (TREE_CODE (gimple_assign_rhs2 (def)) != INTEGER_CST)
+	    return name;
+	  break;
+	case BIT_XOR_EXPR:
+	case LSHIFT_EXPR:
+	case MULT_EXPR:
+	  if (!low_bits
+	      || TREE_CODE (gimple_assign_rhs2 (def)) != INTEGER_CST)
+	    return name;
+	  break;
+	case BIT_NOT_EXPR:
+	case NEGATE_EXPR:
+	  if (!low_bits)
+	    return name;
+	  break;
+	default:
+	  return name;
+	}
+      name = gimple_assign_rhs1 (def);
+    }
+}
+
+/* Return false if NAME can't lead back to an address.  The result of a
+   comparison can't, and neither can the difference of two pointers, the low
+   bits of a variable's address, or a call result that's narrower than a
+   pointer, unless the call only swaps bytes.
+
+   X - &VAR is a length if X points into VAR too, e.g., if X is the end of a
+   string in VAR that a function returned.  Assume that this is the case unless
+   X is known to be something else, i.e., a constant, a parameter, the address
+   of another variable, or a part of an address.
+
+   A function often returns such a value from the scope of the variable that the
+   addresses point to.  */
+
+bool
+live_vars_ssa_cache::may_be_address_p (tree name)
+{
+  if (!vars_ssa_cache::may_be_address_p (name))
+    return false;
+
+  tree type = TREE_TYPE (name);
+  gimple *def = SSA_NAME_DEF_STMT (name);
+  if (is_gimple_call (def)
+      && INTEGRAL_TYPE_P (type)
+      && TYPE_PRECISION (type) < TYPE_PRECISION (ptr_type_node))
+    return (gimple_call_builtin_p (def, BUILT_IN_BSWAP16)
+	    || gimple_call_builtin_p (def, BUILT_IN_BSWAP32));
+
+  if (!is_gimple_assign (def))
+    return true;
+  tree_code code = gimple_assign_rhs_code (def);
+  if (code == POINTER_DIFF_EXPR || TREE_CODE_CLASS (code) == tcc_comparison)
+    return false;
+
+  /* The low bits of a local variable's address only give the offset in a page
+     or in something smaller.  Any other integer or pointer can have a different
+     part of such an address in its low bits, e.g., if a shift moved it there or
+     if it was added to the address of an array.  */
+  if (low_bits_p (def))
+    {
+      tree x = address_origin (gimple_assign_rhs1 (def), true);
+      return (!is_gimple_invariant_address (x)
+	      || (decl_index (get_base_address (TREE_OPERAND (x, 0)))
+		  == INVALID_STACK_INDEX));
+    }
+
+  if (code != MINUS_EXPR || TREE_CODE (gimple_assign_rhs2 (def)) != SSA_NAME)
+    return true;
+  gimple *start = SSA_NAME_DEF_STMT (gimple_assign_rhs2 (def));
+  if (!gimple_assign_cast_p (start)
+      || TREE_CODE (gimple_assign_rhs1 (start)) != ADDR_EXPR)
+    return true;
+  tree var = get_base_address (TREE_OPERAND (gimple_assign_rhs1 (start), 0));
+  if (decl_index (var) == INVALID_STACK_INDEX)
+    return true;
+  tree x = address_origin (gimple_assign_rhs1 (def));
+  if (TREE_CODE (x) == ADDR_EXPR)
+    return get_base_address (TREE_OPERAND (x, 0)) != var;
+  if (TREE_CODE (x) != SSA_NAME || SSA_NAME_IS_DEFAULT_DEF (x))
+    return true;
+  def = SSA_NAME_DEF_STMT (x);
+  return (low_bits_p (def)
+	  || (is_gimple_assign (def)
+	      && gimple_assign_rhs_code (def) == RSHIFT_EXPR));
+}
+
 /* Data structure for compute_live_vars* functions.  */
 
 struct compute_live_vars_data {
@@ -1578,6 +1715,9 @@ struct compute_live_vars_data {
   /* Set of interesting variables.  Variables with uids not in this
      hash_map are not tracked.  */
   live_vars_map *vars;
+  /* The variables whose addresses SSA names refer to, or NULL if only
+     mentions of a variable's name count.  */
+  vars_ssa_cache *cache;
 };
 
 /* Callback for walk_stmt_load_store_addr_ops.  If OP is a VAR_DECL with
@@ -1626,7 +1766,22 @@ compute_live_vars_1 (basic_block bb, compute_live_vars_data *data,
 	      bitmap_clear_bit (data->work, *v);
 	}
       else if (!is_gimple_debug (stmt))
-	walk_stmt_load_store_addr_ops (stmt, data, visit, visit, visit);
+	{
+	  walk_stmt_load_store_addr_ops (stmt, data, visit, visit, visit);
+	  /* When a scope is duplicated, a later copy can reuse an address from
+	     an earlier one, and then it doesn't mention the variable.  Only a
+	     statement that accesses memory or an asm can give the variable a
+	     value or let something else know its address.  What other
+	     statements compute from the address is in the cache.  */
+	  if (data->cache
+	      && (gimple_vuse (stmt) || gimple_code (stmt) == GIMPLE_ASM))
+	    {
+	      ssa_op_iter iter;
+	      tree name;
+	      FOR_EACH_SSA_TREE_OPERAND (name, stmt, iter, SSA_OP_USE)
+		bitmap_ior_into (data->work, (*data->cache) (name));
+	    }
+	}
       if (stmt == stop_after)
 	break;
     }
@@ -1634,10 +1789,12 @@ compute_live_vars_1 (basic_block bb, compute_live_vars_data *data,
 
 /* For function FN and live_vars_map (hash map from DECL_UIDs to a dense set of
    indexes of automatic variables VARS, compute which of those variables are
-   (might be) live at the end of each basic block.  */
+   (might be) live at the end of each basic block.  If CACHE isn't NULL, use it
+   to find the variables that a statement uses through SSA names.  */
 
 vec<bitmap_head>
-compute_live_vars (struct function *fn, live_vars_map *vars)
+compute_live_vars (struct function *fn, live_vars_map *vars,
+		   vars_ssa_cache *cache)
 {
   vec<bitmap_head> active;
 
@@ -1662,7 +1819,7 @@ compute_live_vars (struct function *fn, live_vars_map *vars)
   int n_bbs = pre_and_rev_post_order_compute_fn (fn, NULL, rpo, false);
 
   bool changed = true;
-  compute_live_vars_data data = { active, work, vars };
+  compute_live_vars_data data = { active, work, vars, cache };
   while (changed)
     {
       int i;
@@ -1683,14 +1840,15 @@ compute_live_vars (struct function *fn, live_vars_map *vars)
 }
 
 /* For ACTIVE computed by compute_live_vars, compute a bitmap of variables
-   live after the STOP_AFTER statement and return that bitmap.  */
+   live after the STOP_AFTER statement and return that bitmap.  CACHE has to be
+   the same as for compute_live_vars.  */
 
 bitmap
 live_vars_at_stmt (vec<bitmap_head> &active, live_vars_map *vars,
-		   gimple *stop_after)
+		   gimple *stop_after, vars_ssa_cache *cache)
 {
   bitmap work = BITMAP_ALLOC (NULL);
-  compute_live_vars_data data = { active, work, vars };
+  compute_live_vars_data data = { active, work, vars, cache };
   basic_block bb = gimple_bb (stop_after);
   compute_live_vars_1 (bb, &data, stop_after);
   return work;

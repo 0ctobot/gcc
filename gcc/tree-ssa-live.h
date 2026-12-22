@@ -308,6 +308,14 @@ protected:
      null or something else than a decl.  */
   virtual unsigned decl_index (tree decl) = 0;
 
+  /* Return false if the SSA name NAME can't hold an address.  Only integral
+     and pointer types can.  */
+  virtual bool may_be_address_p (tree name)
+  {
+    return (POINTER_TYPE_P (TREE_TYPE (name))
+	    || ANY_INTEGRAL_TYPE_P (TREE_TYPE (name)));
+  }
+
 private:
   /* Can't copy. */
   vars_ssa_cache(const vars_ssa_cache&) = delete;
@@ -330,9 +338,33 @@ private:
 };
 
 typedef hash_map<int_hash <unsigned int, -1U>, unsigned int> live_vars_map;
-extern vec<bitmap_head> compute_live_vars (struct function *, live_vars_map *);
+
+/* The cache of the variables in a live_vars_map whose addresses SSA names
+   refer to.  */
+class live_vars_ssa_cache : public vars_ssa_cache
+{
+public:
+  live_vars_ssa_cache (struct function *fn, live_vars_map *map)
+    : vars_ssa_cache (fn), vars (map) {}
+
+protected:
+  unsigned decl_index (tree decl) final override
+  {
+    if (decl && VAR_P (decl))
+      if (unsigned int *v = vars->get (DECL_UID (decl)))
+	return *v;
+    return INVALID_STACK_INDEX;
+  }
+  bool may_be_address_p (tree name) final override;
+
+private:
+  live_vars_map *vars;
+};
+
+extern vec<bitmap_head> compute_live_vars (struct function *, live_vars_map *,
+					   vars_ssa_cache * = NULL);
 extern bitmap live_vars_at_stmt (vec<bitmap_head> &, live_vars_map *,
-				 gimple *);
+				 gimple *, vars_ssa_cache * = NULL);
 extern void destroy_live_vars (vec<bitmap_head> &);
 
 

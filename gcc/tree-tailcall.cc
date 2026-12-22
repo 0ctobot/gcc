@@ -644,6 +644,7 @@ empty_eh_cleanup (basic_block bb, int *eh_has_tsan_func_exit, int cnt)
 /* Argument for compute_live_vars/live_vars_at_stmt and what compute_live_vars
    returns.  Computed lazily, but just once for the function.  */
 static live_vars_map *live_vars;
+static live_vars_ssa_cache *live_vars_cache;
 static vec<bitmap_head> live_vars_vec;
 
 /* DECL_UIDs of the local variables and parameters whose address gets used as
@@ -1873,14 +1874,18 @@ find_tail_calls (basic_block bb, edge esucc, struct tailcall **ret,
 	    live_vars->put (DECL_UID (var), cnt++);
 	  }
       if (live_vars)
-	live_vars_vec = compute_live_vars (cfun, live_vars);
+	{
+	  live_vars_cache = new live_vars_ssa_cache (cfun, live_vars);
+	  live_vars_vec = compute_live_vars (cfun, live_vars, live_vars_cache);
+	}
     }
 
   /* Determine a bitmap of variables which are still in scope after the
      call.  */
   bitmap local_live_vars = NULL;
   if (live_vars)
-    local_live_vars = live_vars_at_stmt (live_vars_vec, live_vars, call);
+    local_live_vars = live_vars_at_stmt (live_vars_vec, live_vars, call,
+					 live_vars_cache);
 
   /* Make sure the tail invocation of this function does not indirectly
      refer to local variables.  (Passing variables directly by value
@@ -2851,6 +2856,8 @@ tree_optimize_tail_calls_1 (bool opt_tailcalls, bool only_musttail,
   if (live_vars)
     {
       destroy_live_vars (live_vars_vec);
+      delete live_vars_cache;
+      live_vars_cache = NULL;
       delete live_vars;
       live_vars = NULL;
     }
