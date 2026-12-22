@@ -717,12 +717,44 @@ struct ifc_dr {
   tree rw_predicate;
   tree w_predicate;
   tree base_w_predicate;
+
+  /* The memory location of the data reference: its first byte, given as an
+     innermost loop behavior, and its size.  */
+  innermost_loop_behavior location;
+  tree location_size;
 };
 
 #define IFC_DR(DR) ((struct ifc_dr *) (DR)->aux)
 #define DR_BASE_W_UNCONDITIONALLY(DR) (IFC_DR (DR)->written_at_least_once)
 #define DR_RW_UNCONDITIONALLY(DR) (IFC_DR (DR)->rw_unconditionally)
 #define DR_W_UNCONDITIONALLY(DR) (IFC_DR (DR)->w_unconditionally)
+
+/* Record the memory location that DR accesses.  Two references to the same
+   location can look different, so describe it by the innermost loop behavior
+   of DR and only use the reference itself when that isn't known.  Adjacent
+   bit-fields are a single memory location, so use a reference to their
+   representative for each of them.  */
+
+static void
+record_memory_location (data_reference_p dr)
+{
+  innermost_loop_behavior *location = &IFC_DR (dr)->location;
+  tree ref = DR_REF (dr);
+  bool bit_field_p = (TREE_CODE (ref) == COMPONENT_REF
+		      && DECL_BIT_FIELD_TYPE (TREE_OPERAND (ref, 1)));
+  if (bit_field_p)
+    if (tree rep = DECL_BIT_FIELD_REPRESENTATIVE (TREE_OPERAND (ref, 1)))
+      ref = build3 (COMPONENT_REF, TREE_TYPE (rep), TREE_OPERAND (ref, 0),
+		    rep, NULL_TREE);
+
+  *location = DR_INNERMOST (dr);
+  if (bit_field_p || !DR_BASE_ADDRESS (dr))
+    {
+      memset (location, 0, sizeof (*location));
+      location->base_address = ref;
+    }
+  IFC_DR (dr)->location_size = TYPE_SIZE_UNIT (TREE_TYPE (ref));
+}
 
 /* Iterates over DR's and stores refs, DR and base refs, DR pairs in
    HASH tables.  While storing them in HASH table, it checks if the
@@ -943,10 +975,70 @@ ifcvt_memrefs_wont_trap (gimple *stmt, vec<data_reference_p> drs)
 	   && DR_BASE_W_UNCONDITIONALLY (*base_master_dr))
 	  /* or the base is known to be not readonly.  */
 	  || base_object_writable (DR_REF (a)))
-	return !ref_can_have_store_data_races (base);
+	return true;
     }
 
   return false;
+}
+
+/* Return true if every iteration of LOOP writes the memory location of A,
+   which means that there's a store to it on each path from the header to the
+   latch.  That covers an iteration that leaves LOOP as well, since the only
+   block that can follow the one with the exit is an empty latch.  DRS are the
+   data references of LOOP.  */
+
+static bool
+location_always_written_p (class loop *loop, data_reference_p a,
+			   vec<data_reference_p> drs)
+{
+  /* The blocks that have a store to the location or that are only reached
+     through such blocks.  */
+  auto_bitmap written;
+  for (data_reference_p dr : drs)
+    if (DR_IS_WRITE (dr)
+	&& operand_equal_p (IFC_DR (a)->location_size,
+			    IFC_DR (dr)->location_size, 0)
+	&& innermost_loop_behavior_hash::equal (&IFC_DR (a)->location,
+						&IFC_DR (dr)->location))
+      bitmap_set_bit (written, gimple_bb (DR_STMT (dr))->index);
+
+  /* IFC_BBS starts with the header, and every other block comes after its
+     predecessors.  */
+  for (unsigned i = 1; i < loop->num_nodes; i++)
+    {
+      bool all_preds = true;
+      edge e;
+      edge_iterator ei;
+      FOR_EACH_EDGE (e, ei, ifc_bbs[i]->preds)
+	all_preds &= bitmap_bit_p (written, e->src->index);
+      if (all_preds)
+	bitmap_set_bit (written, ifc_bbs[i]->index);
+    }
+  return bitmap_bit_p (written, loop->latch->index);
+}
+
+/* Return true when making the store in STMT unconditional could introduce a
+   store data race.  Writing back the old value when STMT isn't executed can
+   undo a store by another thread, so this is only safe for memory that the loop
+   writes on every iteration anyway.  An unconditional write to another
+   component of the same object or to fewer bytes at the same address isn't
+   enough for that.  */
+
+static bool
+ifcvt_store_may_race (gimple *stmt, vec<data_reference_p> drs)
+{
+  if (!gimple_vdef (stmt))
+    return false;
+
+  /* Without a DR nothing is known about the other writes in the loop.  */
+  if (gimple_uid (stmt) == 0)
+    return ref_can_have_store_data_races (gimple_assign_lhs (stmt));
+
+  data_reference_p a = drs[gimple_uid (stmt) - 1];
+  if (!ref_can_have_store_data_races (DR_BASE_OBJECT (a)))
+    return false;
+
+  return !location_always_written_p (gimple_bb (stmt)->loop_father, a, drs);
 }
 
 /* Return true if STMT could be converted into a masked load or store
@@ -1036,6 +1128,7 @@ ifcvt_can_predicate (gimple *stmt)
    GIMPLE_ASSIGN statement is not if-convertible if,
    - it is not movable,
    - it could trap,
+   - it could introduce a store data race,
    - LHS is not var decl.  */
 
 static bool
@@ -1070,10 +1163,12 @@ if_convertible_gimple_assign_stmt_p (gimple *stmt,
      we can perform loop versioning.  */
   gimple_set_plf (stmt, GF_PLF_2, false);
 
-  if ((! gimple_vuse (stmt)
-       || gimple_could_trap_p_1 (stmt, false, false)
-       || ! ifcvt_memrefs_wont_trap (stmt, refs))
-      && gimple_could_trap_p (stmt))
+  bool may_race = ifcvt_store_may_race (stmt, refs);
+  if (may_race
+      || ((! gimple_vuse (stmt)
+	   || gimple_could_trap_p_1 (stmt, false, false)
+	   || ! ifcvt_memrefs_wont_trap (stmt, refs))
+	  && gimple_could_trap_p (stmt)))
     {
       if (ifcvt_can_predicate (stmt))
 	{
@@ -1082,7 +1177,9 @@ if_convertible_gimple_assign_stmt_p (gimple *stmt,
 	  return true;
 	}
       if (dump_file && (dump_flags & TDF_DETAILS))
-	fprintf (dump_file, "tree could trap...\n");
+	fprintf (dump_file, "%s...\n",
+		 may_race ? "store could introduce a data race"
+		 : "tree could trap");
       return false;
     }
   else if (gimple_needing_rewrite_undefined (stmt))
@@ -1678,6 +1775,7 @@ if_convertible_loop_p_1 (class loop *loop, vec<data_reference_p> *refs)
       IFC_DR (dr)->rw_predicate = boolean_false_node;
       IFC_DR (dr)->w_predicate = boolean_false_node;
       IFC_DR (dr)->base_w_predicate = boolean_false_node;
+      record_memory_location (dr);
       if (gimple_uid (DR_STMT (dr)) == 0)
 	gimple_set_uid (DR_STMT (dr), i + 1);
 
