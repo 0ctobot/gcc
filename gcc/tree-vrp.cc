@@ -80,8 +80,8 @@ along with GCC; see the file COPYING3.  If not see
 // - rewrite the conditions to take the executable edge
 // - perform DCE on any feeding instructions to those rewritten conditions
 //
-// Then each of the immediate use chain of each export is walked, and a new
-// global range created by unioning the ranges at all remaining use locations.
+// Then the range of each export behind a registered edge becomes global if the
+// edge dominates all remaining uses and the range is unconditional.
 
 class remove_unreachable {
 public:
@@ -93,6 +93,7 @@ public:
   bool remove ();
   bool remove_and_update_globals ();
   bool fully_replaceable (tree name, basic_block bb);
+  bool dominates_uses_p (basic_block bb, tree name);
   vec<edge> m_list;
   range_query &m_ranger;
   bool final_p;
@@ -265,6 +266,25 @@ remove_unreachable::fully_replaceable (tree name, basic_block bb)
 	    saw_in_bb = true;
 	}
       else if (!dominated_by_p (CDI_DOMINATORS, use_bb, bb))
+	return false;
+    }
+  return true;
+}
+
+// Return true if all remaining uses of NAME are below block BB.
+
+bool
+remove_unreachable::dominates_uses_p (basic_block bb, tree name)
+{
+  use_operand_p use_p;
+  imm_use_iterator iter;
+  FOR_EACH_IMM_USE_FAST (use_p, iter, name)
+    {
+      gimple *use_stmt = USE_STMT (use_p);
+      if (is_gimple_debug (use_stmt))
+	continue;
+      basic_block use_bb = gimple_bb (use_stmt);
+      if (use_bb == bb || !dominated_by_p (CDI_DOMINATORS, use_bb, bb))
 	return false;
     }
   return true;
@@ -489,39 +509,22 @@ remove_unreachable::remove_and_update_globals ()
       bitmap_clear_bit (dce, i);
   simple_dce_from_worklist (dce);
 
-  // Loop over all uses of each name and find maximal range. This is the
-  // new global range.
-  use_operand_p use_p;
-  imm_use_iterator iter;
-  EXECUTE_IF_SET_IN_BITMAP (all_exports, 0, i, bi)
-    {
-      name = ssa_name (i);
-      if (!name || SSA_NAME_IN_FREE_LIST (name))
-	continue;
-      value_range r (TREE_TYPE (name));
-      value_range exp_range (TREE_TYPE (name));
-      r.set_undefined ();
-      FOR_EACH_IMM_USE_FAST (use_p, iter, name)
-	{
-	  gimple *use_stmt = USE_STMT (use_p);
-	  if (is_gimple_debug (use_stmt))
-	    continue;
-	  if (!m_ranger.range_of_expr (exp_range, name, use_stmt))
-	    exp_range.set_varying (TREE_TYPE (name));
-	  r.union_ (exp_range);
-	  if (r.varying_p ())
-	    break;
-	}
-      // Include the on-exit range to ensure non-dominated unreachables
-      // don't incorrectly impact the global range.
-      m_ranger.range_on_entry (exp_range, EXIT_BLOCK_PTR_FOR_FN (cfun), name);
-      r.union_ (exp_range);
-      if (r.varying_p () || r.undefined_p ())
-	continue;
-      if (!set_range_info (name, r))
-	continue;
-      change = true;
-    }
+  // Set the global value for each export that's only used below its condition.
+  // It isn't enough if the range holds at all uses and at the end of the
+  // function, since a path can end in a call that doesn't return.
+  for (edge e : m_list)
+    FOR_EACH_GORI_EXPORT_NAME (m_ranger.gori_ssa (), e->src, name)
+      {
+	if (SSA_NAME_IN_FREE_LIST (name)
+	    || !bitmap_bit_p (all_exports, SSA_NAME_VERSION (name))
+	    || !dominates_uses_p (e->src, name)
+	    || !unconditional_range_p (name, *gsi_last_bb (e->src)))
+	  continue;
+	value_range r (TREE_TYPE (name));
+	m_ranger.range_on_entry (r, e->dest, name);
+	if (set_range_info (name, r))
+	  change = true;
+      }
   return change;
 }
 
