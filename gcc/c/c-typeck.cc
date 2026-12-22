@@ -11488,6 +11488,23 @@ init_node_successor (struct init_node *p)
   return r;
 }
 
+/* Return an initializer for the LEN elements of VALUE, a RAW_DATA_CST, that
+   start at element START.  Another initializer can share VALUE, such as another
+   element of the same range, so this never changes VALUE itself.  */
+
+static tree
+raw_data_slice (tree value, unsigned int start, unsigned int len)
+{
+  if (len == 1)
+    return build_int_cst (TREE_TYPE (value),
+			  RAW_DATA_UCHAR_ELT (value, start));
+
+  value = copy_node (value);
+  RAW_DATA_POINTER (value) += start;
+  RAW_DATA_LENGTH (value) = len;
+  return value;
+}
+
 /* Add a new initializer to the tree of pending initializers.  PURPOSE
    identifies the initializer, either array index or field in a structure.
    VALUE is the value of that index or field.  If ORIGTYPE is not
@@ -11544,30 +11561,13 @@ add_pending_init (location_t loc, tree purpose, tree value, tree origtype,
 			end = plen - start - len;
 		      tree v = p->value;
 		      tree origtype = p->origtype;
-		      if (start == 1)
-			p->value = build_int_cst (TREE_TYPE (v),
-						  RAW_DATA_UCHAR_ELT (v, 0));
-		      else
-			{
-			  p->value = v;
-			  if (end > 1)
-			    v = copy_node (v);
-			  RAW_DATA_LENGTH (p->value) = start;
-			}
+		      p->value = raw_data_slice (v, 0, start);
 		      if (end)
 			{
 			  tree epurpose
 			    = size_binop (PLUS_EXPR, purpose,
 					  bitsize_int (len));
-			  if (end > 1)
-			    {
-			      RAW_DATA_LENGTH (v) -= plen - end;
-			      RAW_DATA_POINTER (v) += plen - end;
-			    }
-			  else
-			    v = build_int_cst (TREE_TYPE (v),
-					       RAW_DATA_UCHAR_ELT (v, plen
-								      - end));
+			  v = raw_data_slice (v, plen - end, end);
 			  add_pending_init (loc, epurpose, v, origtype,
 					    implicit, braced_init_obstack);
 			}
@@ -11591,18 +11591,8 @@ add_pending_init (location_t loc, tree purpose, tree value, tree origtype,
 		  unsigned HOST_WIDE_INT len = 1;
 		  if (TREE_CODE (value) == RAW_DATA_CST)
 		    len = RAW_DATA_LENGTH (value);
-		  if ((unsigned) RAW_DATA_LENGTH (p->value) > len + 1)
-		    {
-		      RAW_DATA_LENGTH (p->value) -= len;
-		      RAW_DATA_POINTER (p->value) += len;
-		    }
-		  else
-		    {
-		      unsigned int l = RAW_DATA_LENGTH (p->value) - 1;
-		      p->value
-			= build_int_cst (TREE_TYPE (p->value),
-					 RAW_DATA_UCHAR_ELT (p->value, l));
-		    }
+		  p->value = raw_data_slice (p->value, len,
+					     RAW_DATA_LENGTH (p->value) - len);
 		  p->purpose = size_binop (PLUS_EXPR, p->purpose,
 					   bitsize_int (len));
 		  continue;
@@ -11641,17 +11631,13 @@ add_pending_init (location_t loc, tree purpose, tree value, tree origtype,
 			{
 			  /* The last overlapping prior initval overlaps
 			     only partially.  Shrink it and decrease cnt.  */
-			  unsigned int l = (wi::to_widest (last->purpose)
-					    + RAW_DATA_LENGTH (last->value)
-					    - w).to_uhwi ();
+			  unsigned int l
+			    = (w - wi::to_widest (last->purpose)).to_uhwi ();
 			  --cnt;
-			  RAW_DATA_LENGTH (last->value) -= l;
-			  RAW_DATA_POINTER (last->value) += l;
-			  if (RAW_DATA_LENGTH (last->value) == 1)
-			    last->value
-			      = build_int_cst (TREE_TYPE (last->value),
-					       RAW_DATA_UCHAR_ELT (last->value,
-								   0));
+			  last->value
+			    = raw_data_slice (last->value, l,
+					      RAW_DATA_LENGTH (last->value)
+					      - l);
 			  last->purpose
 			    = size_binop (PLUS_EXPR, last->purpose,
 					  bitsize_int (l));
@@ -11663,21 +11649,17 @@ add_pending_init (location_t loc, tree purpose, tree value, tree origtype,
 			 but doesn't need to be super efficient.  */
 		      gcc_checking_assert ((unsigned) RAW_DATA_LENGTH (value)
 					   > cnt);
-		      RAW_DATA_LENGTH (value) -= cnt;
-		      const unsigned char *s
-			= &RAW_DATA_UCHAR_ELT (value, RAW_DATA_LENGTH (value));
-		      unsigned int o = RAW_DATA_LENGTH (value);
-		      for (r = p; cnt--; ++o, ++s)
+		      unsigned int o = RAW_DATA_LENGTH (value) - cnt;
+		      tree v = value;
+		      value = raw_data_slice (v, 0, o);
+		      for (r = p; cnt--; ++o)
 			{
 			  r = init_node_successor (r);
 			  r->purpose = size_binop (PLUS_EXPR, purpose,
 						   bitsize_int (o));
-			  r->value = build_int_cst (TREE_TYPE (value), *s);
+			  r->value = raw_data_slice (v, o, 1);
 			  r->origtype = origtype;
 			}
-		      if (RAW_DATA_LENGTH (value) == 1)
-			value = build_int_cst (TREE_TYPE (value),
-					       RAW_DATA_UCHAR_ELT (value, 0));
 		    }
 		}
 	      if (!implicit)
@@ -11702,14 +11684,29 @@ add_pending_init (location_t loc, tree purpose, tree value, tree origtype,
 	    r = p;
 	  else
 	    r = init_node_successor (p);
-	  if (r && wi::to_widest (r->purpose) < (wi::to_widest (purpose)
-						 + RAW_DATA_LENGTH (value)))
+	  widest_int w = wi::to_widest (purpose) + RAW_DATA_LENGTH (value);
+	  if (r && wi::to_widest (r->purpose) < w)
 	    {
-	      /* Overlap with at least one prior initval in the range but
-		 not at the start.  */
-	      p = r;
-	      p->purpose = purpose;
-	      goto handle_raw_data;
+	      unsigned int l = (w - wi::to_widest (r->purpose)).to_uhwi ();
+	      if (TREE_CODE (r->value) != RAW_DATA_CST
+		  || (unsigned) RAW_DATA_LENGTH (r->value) <= l)
+		{
+		  /* Overlap with at least one prior initval in the range but
+		     not at the start.  */
+		  p = r;
+		  p->purpose = purpose;
+		  goto handle_raw_data;
+		}
+
+	      /* The only prior initval in the range has elements past its end
+		 that stay, so VALUE needs an entry of its own in front of
+		 them.  */
+	      if (!implicit && warn_override_init)
+		warning_init (loc, OPT_Woverride_init,
+			      "initialized field overwritten");
+	      r->value = raw_data_slice (r->value, l,
+					 RAW_DATA_LENGTH (r->value) - l);
+	      r->purpose = size_binop (PLUS_EXPR, r->purpose, bitsize_int (l));
 	    }
 	}
     }
