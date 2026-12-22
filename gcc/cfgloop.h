@@ -226,6 +226,10 @@ public:
   /* True if we should try harder to vectorize this loop.  */
   unsigned force_vectorize : 1;
 
+  /* True if if-conversion made this copy of a loop only for the vectorizer,
+     and its scalar code can depend on an undefined value.  */
+  unsigned require_vectorize : 1;
+
   /* True if the loop is part of an oacc kernels region.  */
   unsigned in_oacc_kernels_region : 1;
 

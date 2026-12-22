@@ -123,6 +123,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "tree-vectorizer.h"
 #include "tree-eh.h"
 #include "cgraph.h"
+#include "gimple-range.h"
 
 /* For lang_hooks.types.type_for_mode.  */
 #include "langhooks.h"
@@ -148,6 +149,11 @@ static bool need_to_rewrite_undefined;
    be degenerated to two arguments PHI.  See more information in comment
    before phi_convertible_by_degenerating_args.  */
 static bool any_complicated_phi;
+
+/* True if the converted loop selects, stores or tests a value that may be
+   undefined, so that its scalar code can end up depending on that value.  See
+   selects_undef_zero_one_p.  */
+static bool need_to_vectorize;
 
 /* True if we have bitfield accesses we can lower.  */
 static bool need_to_lower_bitfields;
@@ -698,8 +704,10 @@ if_convertible_phi_p (class loop *loop, basic_block bb, gphi *phi)
       print_gimple_stmt (dump_file, phi, 0, TDF_SLIM);
     }
 
-  if (bb != loop->header
-      && gimple_phi_num_args (phi) > 2
+  if (bb == loop->header)
+    return true;
+
+  if (gimple_phi_num_args (phi) > 2
       && !phi_convertible_by_degenerating_args (phi))
     any_complicated_phi = true;
 
@@ -1724,6 +1732,187 @@ build_region (class loop *loop)
   return region;
 }
 
+static tree strip_nop_cond_scalar_reduction (bool, tree);
+
+extern bool gimple_zero_one_valued_p (tree, tree (*) (tree));
+
+/* Return true if VAL is known to be zero or one, except that it can also be
+   undefined.  Create RANGER if it's needed for that.  */
+
+static bool
+maybe_undef_zero_one_p (tree val, std::unique_ptr<gimple_ranger> &ranger)
+{
+  if (TREE_CODE (val) != SSA_NAME
+      || !INTEGRAL_TYPE_P (TREE_TYPE (val))
+      || !ssa_name_maybe_undef_p (val))
+    return false;
+
+  if (gimple_zero_one_valued_p (val, NULL))
+    return true;
+
+  /* A later pass can find a range for VAL that isn't recorded yet.  */
+  if (!ranger)
+    ranger = std::make_unique<gimple_ranger> (false);
+  int_range_max r;
+  return (ranger->range_of_expr (r, val)
+	  && !r.undefined_p ()
+	  && r.nonnegative_p ()
+	  && wi::leu_p (r.upper_bound (), 1));
+}
+
+/* A COND_EXPR can have an undefined value as the operand that it doesn't
+   select.  If that value is known to be zero or one and the other operand is
+   one, though, the COND_EXPR can turn into a bitwise OR.  This uses the bits of
+   the undefined value, which can be anything.  Return true if converting LOOP
+   can result in such a COND_EXPR.
+
+   An operand that isn't known to be one yet can still turn out to be one when
+   the converted loop is unrolled or peeled.  Likewise, a predicate is a bitwise
+   OR of conditions that the source tests one after another, and a later one can
+   be undefined when an earlier one is true.  Set NEED_TO_VECTORIZE in these
+   cases, since all bits of a mask element are the same and a vector select
+   always leaves the undefined value alone.  The rest of the iterations run in
+   the copy of the loop that isn't converted.  */
+
+static bool
+selects_undef_zero_one_p (class loop *loop)
+{
+  /* The names that a PHI can set to one, and the names that it can set to an
+     undefined value.  A COND_EXPR that selects such a name can get simplified
+     to one that selects the PHI's operand.  The same goes for a name that's
+     loaded after such a value has been stored.  */
+  auto_bitmap ones, undefs;
+  std::unique_ptr<gimple_ranger> ranger;
+  auto is_one = [&] (tree val)
+    {
+      return (integer_onep (val)
+	      || (TREE_CODE (val) == SSA_NAME
+		  && bitmap_bit_p (ones, SSA_NAME_VERSION (val))));
+    };
+  auto is_undef = [&] (tree val)
+    {
+      return (maybe_undef_zero_one_p (val, ranger)
+	      || (TREE_CODE (val) == SSA_NAME
+		  && bitmap_bit_p (undefs, SSA_NAME_VERSION (val))));
+    };
+  /* Return true if VAL is what a reduction has at the start of an iteration, or
+     the same bits with another type.  */
+  auto is_reduc = [&] (tree val)
+    {
+      if (tree op = strip_nop_cond_scalar_reduction (true, val))
+	val = op;
+      return (TREE_CODE (val) == SSA_NAME
+	      && is_a<gphi *> (SSA_NAME_DEF_STMT (val))
+	      && gimple_bb (SSA_NAME_DEF_STMT (val)) == loop->header);
+    };
+  bool stores_one = false, stores_undef = false;
+
+  for (unsigned int i = 0; i < loop->num_nodes; i++)
+    {
+      basic_block bb = ifc_bbs[i];
+
+      for (gphi_iterator gsi = gsi_start_phis (bb); !gsi_end_p (gsi);
+	   gsi_next (&gsi))
+	{
+	  gphi *phi = gsi.phi ();
+	  tree res = gimple_phi_result (phi);
+	  bool one = false;
+	  for (unsigned int j = 0; j < gimple_phi_num_args (phi); j++)
+	    one |= is_one (gimple_phi_arg_def (phi, j));
+	  if (one)
+	    bitmap_set_bit (ones, SSA_NAME_VERSION (res));
+
+	  if (bb == loop->header)
+	    continue;
+
+	  bool undef = false;
+	  for (unsigned int j = 0; j < gimple_phi_num_args (phi); j++)
+	    {
+	      tree arg = gimple_phi_arg_def (phi, j);
+	      undef |= is_undef (arg);
+	      if (TREE_CODE (arg) == SSA_NAME && ssa_name_maybe_undef_p (arg))
+		{
+		  need_to_vectorize = true;
+		  ssa_name_set_maybe_undef (res);
+		}
+	    }
+	  if (undef)
+	    {
+	      if (one)
+		return true;
+	      bitmap_set_bit (undefs, SSA_NAME_VERSION (res));
+	    }
+	}
+
+      bool predicated = !dominated_by_p (CDI_DOMINATORS, loop->latch, bb);
+      for (gimple_stmt_iterator gsi = gsi_start_nondebug_bb (bb);
+	   !gsi_end_p (gsi); gsi_next_nondebug (&gsi))
+	{
+	  gimple *stmt = gsi_stmt (gsi);
+	  if (gimple_store_p (stmt) && gimple_assign_single_p (stmt))
+	    {
+	      /* The other operand of a store's COND_EXPR is what the memory
+		 contains.  */
+	      tree rhs = gimple_assign_rhs1 (stmt);
+	      bool one = is_one (rhs), undef = is_undef (rhs);
+	      if (predicated
+		  && ((undef && stores_one) || (one && stores_undef)))
+		return true;
+	      stores_one |= one;
+	      stores_undef |= undef;
+	    }
+
+	  tree lhs = gimple_get_lhs (stmt);
+	  if (lhs && TREE_CODE (lhs) != SSA_NAME)
+	    lhs = NULL_TREE;
+
+	  if (lhs
+	      && gimple_assign_load_p (stmt)
+	      && INTEGRAL_TYPE_P (TREE_TYPE (lhs)))
+	    {
+	      if (stores_one)
+		bitmap_set_bit (ones, SSA_NAME_VERSION (lhs));
+	      if (stores_undef)
+		{
+		  bitmap_set_bit (undefs, SSA_NAME_VERSION (lhs));
+		  ssa_name_set_maybe_undef (lhs);
+		}
+	    }
+
+	  if (!predicated)
+	    continue;
+
+	  /* A reduction multiplies by one if the block isn't executed, see
+	     convert_scalar_cond_reduction.  */
+	  if (is_gimple_assign (stmt)
+	      && gimple_assign_rhs_code (stmt) == MULT_EXPR)
+	    {
+	      tree op1 = gimple_assign_rhs1 (stmt);
+	      tree op2 = gimple_assign_rhs2 (stmt);
+	      if ((is_reduc (op1) && is_undef (op2))
+		  || (is_reduc (op2) && is_undef (op1)))
+		return true;
+	    }
+
+	  /* The statements of a predicated block are going to be executed in
+	     every iteration, even if one of their operands is undefined.  The
+	     ones without a result store or test the value.  */
+	  tree use;
+	  ssa_op_iter iter;
+	  FOR_EACH_SSA_TREE_OPERAND (use, stmt, iter, SSA_OP_USE)
+	    if (ssa_name_maybe_undef_p (use))
+	      {
+		if (lhs)
+		  ssa_name_set_maybe_undef (lhs);
+		else
+		  need_to_vectorize = true;
+	      }
+	}
+    }
+
+  return false;
+}
+
 /* Return true when LOOP is if-convertible.  This is a helper function
    for if_convertible_loop_p.  REFS and DDRS are initialized and freed
    in if_convertible_loop_p.  */
@@ -1826,6 +2015,13 @@ if_convertible_loop_p_1 (class loop *loop, vec<data_reference_p> *refs)
       if (gswitch *s = safe_dyn_cast <gswitch *> (*gsi_last_bb (bb)))
 	if (!if_convertible_switch_p (s))
 	  return false;
+    }
+
+  if (selects_undef_zero_one_p (loop))
+    {
+      if (dump_file && (dump_flags & TDF_DETAILS))
+	fprintf (dump_file, "a value of zero or one may be undefined\n");
+      return false;
     }
 
   if (dump_file)
@@ -2362,6 +2558,13 @@ again:
   locs[0] = gimple_location (arg0_def_stmt);
   locs[1] = gimple_location (arg1_def_stmt);
   if (!factor_operation_ok (arg1_op.code, opnum, args, locs, 2, true, true))
+    return;
+
+  /* The COND_EXPR would select between the two operands then, which can turn
+     into a bitwise OR like in selects_undef_zero_one_p.  */
+  if ((TREE_CODE (new_arg0) == SSA_NAME && ssa_name_maybe_undef_p (new_arg0))
+      || (TREE_CODE (new_arg1) == SSA_NAME
+	  && ssa_name_maybe_undef_p (new_arg1)))
     return;
 
   tree new_res = make_ssa_name (TREE_TYPE (new_arg0), NULL);
@@ -3867,6 +4070,57 @@ ifcvt_available_on_edge_p (edge pe, tree value)
   return false;
 }
 
+/* Return true if STMT combines two names by a bitwise OR or a bitwise AND.  The
+   front ends evaluate `d || v' as `d | v' when V has no side effects, and the
+   if-conversion combines nested conditions the same way.  The source doesn't
+   use V when D is true, but only the lowest bit of the result comes from D then
+   and an undefined V can leave garbage in the others.  An AND is no better
+   because `~d & ~v' gets folded to `~(d | v)'.  */
+
+static bool
+combines_conditions_p (gimple *stmt)
+{
+  if (!is_gimple_assign (stmt))
+    return false;
+
+  tree_code code = gimple_assign_rhs_code (stmt);
+  return ((code == BIT_IOR_EXPR || code == BIT_AND_EXPR)
+	  && TREE_CODE (gimple_assign_rhs1 (stmt)) == SSA_NAME
+	  && TREE_CODE (gimple_assign_rhs2 (stmt)) == SSA_NAME);
+}
+
+/* NAME may be undefined.  Return true if the source uses an undefined value
+   whenever it uses NAME in that case, which is only certain when NAME doesn't
+   depend on a combination of conditions.  */
+
+static bool
+undef_in_source_p (tree name)
+{
+  int limit = param_ssa_name_def_chain_limit;
+  auto_vec<tree, 16> worklist;
+  auto_bitmap visited;
+
+  worklist.quick_push (name);
+  while (!worklist.is_empty ())
+    {
+      gimple *def = SSA_NAME_DEF_STMT (worklist.pop ());
+      if (limit-- <= 0 || combines_conditions_p (def))
+	return false;
+
+      ssa_op_iter iter;
+      use_operand_p use_p;
+      FOR_EACH_PHI_OR_STMT_USE (use_p, def, iter, SSA_OP_USE)
+	{
+	  tree use = USE_FROM_PTR (use_p);
+	  if (TREE_CODE (use) == SSA_NAME
+	      && ssa_name_maybe_undef_p (use)
+	      && bitmap_set_bit (visited, SSA_NAME_VERSION (use)))
+	    worklist.safe_push (use);
+	}
+    }
+  return true;
+}
+
 /* Return true if STMT can be hoisted from if-converted loop LOOP to
    edge PE.  */
 
@@ -3894,7 +4148,22 @@ ifcvt_can_hoist (class loop *loop, edge pe, gimple *stmt)
       || gimple_vuse (stmt))
     return false;
 
+  /* Don't move a combination of conditions if one of them may be undefined, or
+     anything that depends on one.  A scalar negation only flips the lowest bit
+     of `d | v' because a truth value is expected to be zero or one, and garbage
+     in the other bits still makes the result nonzero.  This is no problem in a
+     vectorized loop, see selects_undef_zero_one_p.  */
   int num_args = gimple_num_args (stmt);
+  bool combines = combines_conditions_p (stmt);
+  for (int i = 0; i < num_args; ++i)
+    {
+      tree arg = gimple_arg (stmt, i);
+      if (TREE_CODE (arg) == SSA_NAME
+	  && ssa_name_maybe_undef_p (arg)
+	  && (combines || !undef_in_source_p (arg)))
+	return false;
+    }
+
   if (pe != loop_preheader_edge (loop))
     {
       for (int i = 0; i < num_args; ++i)
@@ -3924,6 +4193,13 @@ ifcvt_hoist_invariants (class loop *loop, edge pe)
       gimple *stmt = gsi_stmt (gsi);
       if (ifcvt_can_hoist (loop, pe, stmt))
 	{
+	  /* The names of the predicates are new and don't have a mark yet.  */
+	  tree use, lhs = gimple_get_lhs (stmt);
+	  ssa_op_iter iter;
+	  FOR_EACH_SSA_TREE_OPERAND (use, stmt, iter, SSA_OP_USE)
+	    if (lhs && ssa_name_maybe_undef_p (use))
+	      ssa_name_set_maybe_undef (lhs);
+
 	  /* Once we've hoisted one statement, insert other statements
 	     after it.  */
 	  gsi_remove (&gsi, false);
@@ -4204,6 +4480,7 @@ tree_if_conversion (class loop *loop, vec<gimple *> *preds)
   need_to_predicate = false;
   need_to_rewrite_undefined = false;
   any_complicated_phi = false;
+  need_to_vectorize = false;
 
   /* Apply more aggressive if-conversion when loop or its outer loop were
      marked with simd pragma.  When that's the case, we try to if-convert
@@ -4298,6 +4575,8 @@ tree_if_conversion (class loop *loop, vec<gimple *> *preds)
        whose condition can end up using those invariants.  */
     pe = single_pred_edge (gimple_bb (preds->last ()));
 
+  loop->require_vectorize = need_to_vectorize;
+
   if (need_to_lower_bitfields)
     {
       if (dump_file && (dump_flags & TDF_DETAILS))
@@ -4380,6 +4659,10 @@ tree_if_conversion (class loop *loop, vec<gimple *> *preds)
       loop = rloop;
       reads_to_lower.truncate (0);
       writes_to_lower.truncate (0);
+      /* The names that are set in the copy are new and don't tell yet whether
+	 they may be undefined.  */
+      if (need_to_vectorize)
+	mark_ssa_maybe_undefs ();
       goto again;
     }
 
@@ -4429,6 +4712,8 @@ pass_if_conversion::execute (function *fun)
 
   if (number_of_loops (fun) <= 1)
     return 0;
+
+  mark_ssa_maybe_undefs ();
 
   auto_vec<gimple *> preds;
   for (auto loop : loops_list (cfun, 0))
