@@ -1171,6 +1171,7 @@ vect_set_loop_condition_partial_vectors_avx512 (class loop *loop,
       /* Provide a definition of each vector in the control group.  */
       tree next_ctrl = NULL_TREE;
       tree first_rem = NULL_TREE;
+      tree first_skip = NULL_TREE;
       tree ctrl;
       unsigned int i;
       FOR_EACH_VEC_ELT_REVERSE (rgc.controls, i, ctrl)
@@ -1204,11 +1205,11 @@ vect_set_loop_condition_partial_vectors_avx512 (class loop *loop,
 	    init_ctrl = build_minus_one_cst (ctrl_type);
 	  else
 	    {
-	      /* The remaining work items initially are niters.  Saturate,
-		 splat and compare.  */
+	      /* The remaining work items initially are niters, after the
+		 skipped ones.  Saturate, splat and compare.  */
 	      if (!first_rem)
 		{
-		  first_rem = niters;
+		  first_rem = niters_adj;
 		  if (TYPE_PRECISION (TREE_TYPE (vectype))
 		      < TYPE_PRECISION (iv_type))
 		    first_rem = gimple_build (&preheader_seq,
@@ -1228,31 +1229,23 @@ vect_set_loop_condition_partial_vectors_avx512 (class loop *loop,
 	  poly_uint64 const_skip;
 	  if (niters_skip
 	      && !(poly_int_tree_p (niters_skip, &const_skip)
-		   && known_le (const_skip, bias)))
+		   && known_le (const_skip * rgc.max_nscalars_per_iter,
+				bias)))
 	    {
-	      /* For integer mode masks it's cheaper to shift out the bits
-		 since that avoids loading a constant.  */
-	      gcc_assert (GET_MODE_CLASS (TYPE_MODE (ctrl_type)) == MODE_INT);
-	      init_ctrl = gimple_build (&preheader_seq, VIEW_CONVERT_EXPR,
-					lang_hooks.types.type_for_mode
-					  (TYPE_MODE (ctrl_type), 1),
-					init_ctrl);
-	      /* ???  But when the shift amount isn't constant this requires
-		 a round-trip to GRPs.  We could apply the bias to either
-		 side of the compare instead.  */
-	      tree shift = gimple_build (&preheader_seq, MINUS_EXPR,
-					 TREE_TYPE (niters_skip), niters_skip,
-					 build_int_cst (TREE_TYPE (niters_skip),
-							bias));
-	      shift = gimple_build (&preheader_seq, MULT_EXPR,
-				    TREE_TYPE (niters_skip), shift,
-				    build_int_cst (TREE_TYPE (niters_skip),
-						   rgc.max_nscalars_per_iter));
-	      init_ctrl = gimple_build (&preheader_seq, LSHIFT_EXPR,
-					TREE_TYPE (init_ctrl),
-					init_ctrl, shift);
-	      init_ctrl = gimple_build (&preheader_seq, VIEW_CONVERT_EXPR,
-					ctrl_type, init_ctrl);
+	      if (!first_skip)
+		{
+		  first_skip = gimple_convert (&preheader_seq,
+					       TREE_TYPE (vectype),
+					       niters_skip);
+		  first_skip = gimple_build_vector_from_val (&preheader_seq,
+							     vectype,
+							     first_skip);
+		}
+	      tree skip_ctrl = gimple_build (&preheader_seq, GE_EXPR,
+					     ctrl_type, cmp_series,
+					     first_skip);
+	      init_ctrl = gimple_build (&preheader_seq, BIT_AND_EXPR,
+					ctrl_type, init_ctrl, skip_ctrl);
 	    }
 
 	  /* Get the control value for the next iteration of the loop.  */
