@@ -3700,7 +3700,8 @@ get_constant_section (tree exp, unsigned int align)
 					 align);
 }
 
-/* Return the size of constant EXP in bytes.  */
+/* Return the size of constant EXP in bytes, including the data of a flexible
+   array member that goes past the end of EXP's type.  */
 
 static HOST_WIDE_INT
 get_constant_size (tree exp)
@@ -3711,6 +3712,8 @@ get_constant_size (tree exp)
   gcc_checking_assert (size >= 0);
   gcc_checking_assert (TREE_CODE (exp) != STRING_CST
 		       || size >= TREE_STRING_LENGTH (exp));
+  if (tree end = flexible_array_data_end (exp))
+    size = MAX (size, tree_to_shwi (end));
   return size;
 }
 

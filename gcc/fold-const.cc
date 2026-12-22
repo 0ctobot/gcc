@@ -8071,39 +8071,48 @@ find_bitfield_repr_type (int fieldsize, int len)
   return NULL_TREE;
 }
 
-/* If INIT, the initializer of a member, holds data for a flexible array member
-   at its end, return the number of bytes from the start of the member to the
-   end of the data.  The data isn't part of the size of the member.  Return
+/* If the initializer INIT holds data for a flexible array member at its end,
+   return the number of bytes from the start of INIT's object to the end of the
+   data.  The data isn't part of the size of the object's type.  Return
    NULL_TREE if there's no such data.  */
 
 tree
 flexible_array_data_end (const_tree init)
 {
-  tree end = size_zero_node;
-  while (true)
+  while (CONVERT_EXPR_P (init) || TREE_CODE (init) == VIEW_CONVERT_EXPR)
+    init = TREE_OPERAND (init, 0);
+  if (TREE_CODE (init) != CONSTRUCTOR || CONSTRUCTOR_NELTS (init) == 0)
+    return NULL_TREE;
+
+  const constructor_elt &last = CONSTRUCTOR_ELTS (init)->last ();
+  if (!last.index)
+    return NULL_TREE;
+
+  if (RECORD_OR_UNION_TYPE_P (TREE_TYPE (init)))
     {
-      while (CONVERT_EXPR_P (init) || TREE_CODE (init) == VIEW_CONVERT_EXPR)
-	init = TREE_OPERAND (init, 0);
-      if (TREE_CODE (init) != CONSTRUCTOR
-	  || !RECORD_OR_UNION_TYPE_P (TREE_TYPE (init))
-	  || !TYPE_INCLUDES_FLEXARRAY (TREE_TYPE (init))
-	  || CONSTRUCTOR_NELTS (init) == 0)
-	return NULL_TREE;
-
-      const constructor_elt &last = CONSTRUCTOR_ELTS (init)->last ();
       tree type = TREE_TYPE (last.index);
-      init = last.value;
-      end = size_binop (PLUS_EXPR, end, byte_position (last.index));
-      if (TREE_CODE (type) != ARRAY_TYPE)
-	continue;
-      if (COMPLETE_TYPE_P (type))
+      tree end;
+      if (TREE_CODE (type) != ARRAY_TYPE || COMPLETE_TYPE_P (type))
+	end = flexible_array_data_end (last.value);
+      else if (TREE_CODE (last.value) == STRING_CST)
+	end = size_int (TREE_STRING_LENGTH (last.value));
+      else
+	end = TYPE_SIZE_UNIT (TREE_TYPE (last.value));
+      if (!end)
 	return NULL_TREE;
-
-      tree size = TYPE_SIZE_UNIT (TREE_TYPE (init));
-      if (TREE_CODE (init) == STRING_CST)
-	size = size_int (TREE_STRING_LENGTH (init));
-      return size ? size_binop (PLUS_EXPR, end, size) : NULL_TREE;
+      return size_binop (PLUS_EXPR, byte_position (last.index), end);
     }
+
+  tree end = flexible_array_data_end (last.value);
+  if (!end)
+    return NULL_TREE;
+  tree index = last.index;
+  if (TREE_CODE (index) == RANGE_EXPR)
+    index = TREE_OPERAND (index, 1);
+  tree size = TYPE_SIZE_UNIT (TREE_TYPE (TREE_TYPE (init)));
+  return size_binop (PLUS_EXPR, end,
+		     size_binop (MULT_EXPR, fold_convert (sizetype, index),
+				 size));
 }
 
 /* Similar to native_encode_expr, but also handle CONSTRUCTORs, VCEs,

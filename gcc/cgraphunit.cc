@@ -974,6 +974,20 @@ varpool_node::finalize_decl (tree decl)
 
   if (node->definition)
     return;
+
+  /* The data of a flexible array member isn't part of the type's size.  Make
+     room for it if DECL got its initializer after it was laid out, e.g., when
+     the gimplifier made a const automatic object static.  */
+  if (DECL_INITIAL (decl) && tree_fits_uhwi_p (DECL_SIZE_UNIT (decl)))
+    {
+      tree end = flexible_array_data_end (DECL_INITIAL (decl));
+      if (end && tree_int_cst_lt (DECL_SIZE_UNIT (decl), end))
+	{
+	  DECL_SIZE_UNIT (decl) = end;
+	  DECL_SIZE (decl) = bit_from_pos (end, bitsize_zero_node);
+	}
+    }
+
   /* Set definition first before calling notice_global_symbol so that
      it is available to notice_global_symbol.  */
   node->definition = true;

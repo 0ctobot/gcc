@@ -10211,6 +10211,12 @@ fold_array_ctor_reference (tree type, tree ctor,
   /* And offset within the access.  */
   inner_offset = offset % (elt_size.to_uhwi () * BITS_PER_UNIT);
 
+  /* The data of a flexible array member in the last element can go past that
+     element.  A read there finds no element, but it isn't zero.  */
+  tree data_end = flexible_array_data_end (ctor);
+  const bool in_data_p
+    = data_end && tree_to_uhwi (data_end) > offset / BITS_PER_UNIT;
+
   unsigned HOST_WIDE_INT elt_sz = elt_size.to_uhwi ();
   if (size > elt_sz * BITS_PER_UNIT)
     {
@@ -10225,7 +10231,7 @@ fold_array_ctor_reference (tree type, tree ctor,
       tree val = get_array_ctor_element_at_index (ctor, access_index,
 						  &ctor_idx);
       if (!val && ctor_idx >= CONSTRUCTOR_NELTS (ctor))
-	return build_zero_cst (type);
+	return in_data_p ? NULL_TREE : build_zero_cst (type);
 
       /* native-encode adjacent ctor elements.  */
       unsigned char buf[MAX_BITSIZE_MODE_ANY_MODE / BITS_PER_UNIT];
@@ -10352,7 +10358,7 @@ fold_array_ctor_reference (tree type, tree ctor,
 
   /* Memory not explicitly mentioned in constructor is 0 (or
      the reference is out of range).  */
-  return type ? build_zero_cst (type) : NULL_TREE;
+  return type && !in_data_p ? build_zero_cst (type) : NULL_TREE;
 }
 
 /* CTOR is a CONSTRUCTOR of a record or union type.  Fold a reference of SIZE

@@ -35,6 +35,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "timevar.h"
 #include "stringpool.h"
 #include "cgraph.h"
+#include "fold-const.h"
 #include "stor-layout.h"
 #include "varasm.h"
 #include "attribs.h"
@@ -7523,6 +7524,19 @@ layout_var_decl (tree decl)
 		  DECL_SIZE_UNIT (decl)
 		    = size_binop (MAX_EXPR, DECL_SIZE_UNIT (decl),
 				  TYPE_SIZE_UNIT (vtype));
+		}
+	    }
+	  else if (TREE_STATIC (decl))
+	    {
+	      /* A copy of a constant object can also have the data in a nested
+		 member or in an array element.  */
+	      tree end = flexible_array_data_end (DECL_INITIAL (decl));
+	      if (end && tree_int_cst_lt (DECL_SIZE_UNIT (decl), end))
+		{
+		  DECL_SIZE_UNIT (decl) = end;
+		  DECL_SIZE (decl)
+		    = size_binop (MULT_EXPR, fold_convert (bitsizetype, end),
+				  bitsize_unit_node);
 		}
 	    }
 	}
