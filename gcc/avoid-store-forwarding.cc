@@ -191,6 +191,7 @@ is_store_forwarding (rtx store_mem, rtx load_mem, HOST_WIDE_INT *off_val)
     *off_val = off_val_tmp;
 
   return (MEM_SIZE (load_mem).is_constant ()
+	  && MEM_ADDR_SPACE (load_mem) == MEM_ADDR_SPACE (store_mem)
 	  && rtx_equal_p (load_base, store_base)
 	  && known_subrange_p (store_offset, MEM_SIZE (store_mem),
 			       load_offset, MEM_SIZE (load_mem))
