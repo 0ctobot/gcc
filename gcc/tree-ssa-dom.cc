@@ -1325,8 +1325,9 @@ dom_opt_dom_walker::set_global_ranges_from_unreachable_edges (basic_block bb)
     if (all_uses_feed_or_dominated_by_stmt (name, stmt)
 	// The condition must post-dominate the definition point.
 	&& (SSA_NAME_IS_DEFAULT_DEF (name)
-	    || (gimple_bb (SSA_NAME_DEF_STMT (name))
-		== pred_e->src)))
+	    ? unconditional_range_p (name, stmt)
+	    : (gimple_bb (SSA_NAME_DEF_STMT (name))
+	       == pred_e->src)))
       {
 	r.set_range_class (TREE_TYPE (name));
 	if (m_ranger->range_on_edge (r, pred_e, name)

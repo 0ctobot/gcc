@@ -134,6 +134,100 @@ remove_unreachable::maybe_register (gimple *s)
     m_list.safe_push (e);
 }
 
+// Return true if a path from block FROM can get around block TO and then joins
+// a path through TO.  FROM is the header of LOOP, or LOOP is NULL.
+
+static bool
+path_around_p (basic_block from, basic_block to, class loop *loop)
+{
+  if (from == to)
+    return false;
+
+  // Collect the blocks that can be entered on the way around TO.  Paths to
+  // another __builtin_unreachable are never taken.
+  edge e;
+  edge_iterator ei;
+  auto_bitmap around;
+  auto_vec<basic_block, 16> worklist;
+  worklist.quick_push (from);
+  while (!worklist.is_empty ())
+    {
+      basic_block bb = worklist.pop ();
+      FOR_EACH_EDGE (e, ei, bb->succs)
+	{
+	  if (e->dest == to
+	      || (EDGE_COUNT (e->dest->succs) == 0
+		  && gimple_seq_unreachable_p (bb_seq (e->dest))))
+	    continue;
+	  // Paths through TO lead back to FROM, so they can also get here.
+	  if (loop && !flow_bb_inside_loop_p (loop, e->dest))
+	    return true;
+	  if (bitmap_set_bit (around, e->dest->index))
+	    worklist.safe_push (e->dest);
+	}
+    }
+
+  // Another path joins if it can enter one of these blocks from elsewhere.
+  unsigned int i;
+  bitmap_iterator bi;
+  EXECUTE_IF_SET_IN_BITMAP (around, 0, i, bi)
+    FOR_EACH_EDGE (e, ei, BASIC_BLOCK_FOR_FN (cfun, i)->preds)
+      if (e->src != from && !bitmap_bit_p (around, e->src->index))
+	return true;
+  return false;
+}
+
+// A range that NAME only has below COND can become its global range if COND
+// dominates all uses of NAME, but other passes then rely on that range wherever
+// they make a use of NAME unconditional.  For example,
+//    r = d ? v : 1;
+// becomes v | !d in phiopt if v is known to be 0 or 1, which is wrong if the
+// range only holds when d is true.  Return true if the range can become global,
+// which takes that no path from the definition of NAME leads around COND and
+// then joins a path through COND.
+
+bool
+unconditional_range_p (tree name, gimple *cond)
+{
+  basic_block bb = gimple_bb (cond);
+  basic_block def_bb = (SSA_NAME_IS_DEFAULT_DEF (name)
+			? ENTRY_BLOCK_PTR_FOR_FN (cfun)
+			: gimple_bb (SSA_NAME_DEF_STMT (name)));
+
+  // If COND is in a loop that doesn't define NAME, the paths through COND also
+  // lead to the header of the loop, where they join the first path to COND.
+  // This doesn't matter if every path from the header leads to COND.
+  for (class loop *loop = bb->loop_father;
+       loop_outer (loop) && !flow_bb_inside_loop_p (loop, def_bb);
+       loop = loop_outer (loop))
+    {
+      if (path_around_p (loop->header, bb, loop))
+	return false;
+      bb = loop->header;
+    }
+  return !path_around_p (def_bb, bb, NULL);
+}
+
+// Return true if NAME is only used to compute COND.  Once COND is gone, nothing
+// is left that the global range of NAME could affect.
+
+static bool
+only_feeds_cond_p (tree name, gimple *cond)
+{
+  use_operand_p use_p;
+  gimple *use_stmt;
+  while (single_imm_use (name, &use_p, &use_stmt))
+    {
+      if (use_stmt == cond)
+	return true;
+      if (!is_gimple_assign (use_stmt)
+	  || TREE_CODE (gimple_assign_lhs (use_stmt)) != SSA_NAME)
+	break;
+      name = gimple_assign_lhs (use_stmt);
+    }
+  return false;
+}
+
 // Return true if all uses of NAME are dominated by block BB.  1 use
 // is allowed in block BB, This is one we hope to remove.
 // ie
@@ -224,6 +318,12 @@ remove_unreachable::handle_early (gimple *s, edge e)
 	return;
     }
 
+  // The range of each export has to hold on every path that matters, except if
+  // the export is only used for the condition, which is removed below.
+  FOR_EACH_GORI_EXPORT_NAME (m_ranger.gori_ssa (), e->src, name)
+    if (!only_feeds_cond_p (name, s) && !unconditional_range_p (name, s))
+      return;
+
   // Exporting a global range due to a __builtin_unreachable may cause the
   // next range query in the export list to terminate in GORI earlier than
   // desired.  The entire point is to bypass the need for the unreachable by
@@ -297,7 +397,9 @@ remove_unreachable::remove ()
       if (!name)
 	name = gimple_range_ssa_p (gimple_cond_rhs (s));
       // Check if global value can be set for NAME.
-      if (name && fully_replaceable (name, e->src))
+      if (name
+	  && fully_replaceable (name, e->src)
+	  && unconditional_range_p (name, s))
 	{
 	  value_range r (TREE_TYPE (name));
 	  if (gori_name_on_edge (r, name, e, &m_ranger))
