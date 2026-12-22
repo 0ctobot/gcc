@@ -12658,10 +12658,13 @@ fold_binary_loc (location_t loc, enum tree_code code, tree type,
 	 convert all the cases into explicit comparisons, but they may
 	 well not be faster than doing the ABS and one comparison.
 	 But ABS (X) <= C is a range comparison, which becomes a subtraction
-	 and a comparison, and is probably faster.  */
+	 and a comparison, and is probably faster.  Don't do that if signed
+	 overflow wraps, since ABS (X) is then negative for the minimum value
+	 of its type.  */
       if (code == LE_EXPR
 	  && TREE_CODE (arg1) == INTEGER_CST
 	  && TREE_CODE (arg0) == ABS_EXPR
+	  && !TYPE_OVERFLOW_WRAPS (TREE_TYPE (arg0))
 	  && ! TREE_SIDE_EFFECTS (arg0)
 	  && (tem = negate_expr (arg1)) != 0
 	  && TREE_CODE (tem) == INTEGER_CST
