@@ -14010,9 +14010,19 @@ component_ref_size (tree ref, special_array_member *sam /* = NULL */)
 	  memsize = TYPE_SIZE_UNIT (bt);
 	}
       else if (DECL_P (base))
-	/* Use the size of the BASE object (possibly an array of some
-	   other type such as char used to store the struct).  */
-	memsize = DECL_SIZE_UNIT (base);
+	{
+	  /* The same goes for the flexible array member of a struct nested
+	     at the end of BASE.  */
+	  if (decl_size_may_grow_p (base)
+	      && RECORD_OR_UNION_TYPE_P (basetype)
+	      && TYPE_INCLUDES_FLEXARRAY (basetype)
+	      && *sam != special_array_member::int_0)
+	    return NULL_TREE;
+
+	  /* Use the size of the BASE object (possibly an array of some
+	     other type such as char used to store the struct).  */
+	  memsize = DECL_SIZE_UNIT (base);
+	}
       else
 	return NULL_TREE;
     }

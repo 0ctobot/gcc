@@ -904,6 +904,15 @@ decl_init_size (tree decl, bool min)
 {
   tree size = DECL_SIZE_UNIT (decl);
   tree type = TREE_TYPE (decl);
+
+  /* The definition of an extern object can initialize any number of elements
+     of a flexible array member, which may be in a nested struct or union.  So
+     can a strong definition that replaces a weak one.  */
+  if (RECORD_OR_UNION_TYPE_P (type)
+      && TYPE_INCLUDES_FLEXARRAY (type)
+      && decl_size_may_grow_p (decl))
+    return min ? TYPE_SIZE_UNIT (type) : NULL_TREE;
+
   if (TREE_CODE (type) != RECORD_TYPE)
     return size;
 
@@ -1380,7 +1389,9 @@ addr_object_size (struct object_size_info *osi, const_tree ptr,
     {
       pt_var_size = pt_var_wholesize
 	= decl_init_size (pt_var, object_size_type & OST_MINIMUM);
-      if (!pt_var_size)
+      /* If the size isn't known because of a flexible array member, the other
+	 members still have the size of their type.  */
+      if (!pt_var_size && !COMPLETE_TYPE_P (TREE_TYPE (pt_var)))
 	return false;
     }
   else if (TREE_CODE (pt_var) == STRING_CST)
@@ -1419,6 +1430,12 @@ addr_object_size (struct object_size_info *osi, const_tree ptr,
 	      || (pt_var_size && TREE_CODE (pt_var_size) == INTEGER_CST
 		  && tree_int_cst_lt (pt_var_size,
 				      TYPE_SIZE_UNIT (TREE_TYPE (var)))))
+	    var = pt_var;
+	  /* A structure or union that ends in a flexible array member includes
+	     the elements of that array, which its type doesn't count.  */
+	  else if (DECL_P (pt_var)
+		   && RECORD_OR_UNION_TYPE_P (TREE_TYPE (var))
+		   && TYPE_INCLUDES_FLEXARRAY (TREE_TYPE (var)))
 	    var = pt_var;
 	  else if (var != pt_var && TREE_CODE (pt_var) == MEM_REF)
 	    {
