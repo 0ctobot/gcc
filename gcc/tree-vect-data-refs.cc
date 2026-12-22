@@ -5292,6 +5292,11 @@ vect_check_gather_scatter (stmt_vec_info stmt_info, tree vectype,
   if (!multiple_p (pbitpos, BITS_PER_UNIT))
     return false;
 
+  /* Neither the internal functions and built-in functions nor the scalar
+     accesses that emulate them know about address spaces.  */
+  if (!ADDR_SPACE_GENERIC_P (vect_dr_addr_space (dr)))
+    return false;
+
   /* We need to be able to form an address to the base which for example
      isn't possible for hard registers.  */
   if (may_be_nonaddressable_p (base))
