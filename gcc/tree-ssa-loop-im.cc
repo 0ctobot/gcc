@@ -1015,15 +1015,15 @@ set_profitable_level (gimple *stmt)
   set_level (stmt, gimple_bb (stmt)->loop_father, get_lim_data (stmt)->max_loop);
 }
 
-/* Returns true if STMT is a call that has side effects.  */
+/* Returns true if the statements behind STMT may not be executed even if STMT
+   is, since STMT may not return or may throw.  Any call with side effects
+   counts, even if it's known to return.  */
 
 static bool
-nonpure_call_p (gimple *stmt)
+may_not_continue_p (gimple *stmt)
 {
-  if (gimple_code (stmt) != GIMPLE_CALL)
-    return false;
-
-  return gimple_has_side_effects (stmt);
+  return ((is_gimple_call (stmt) && gimple_has_side_effects (stmt))
+	  || stmt_can_terminate_bb_p (stmt));
 }
 
 /* Rewrite a/b to a*(1/b).  Return the invariant stmt to process.  */
@@ -1222,19 +1222,22 @@ compute_invariantness (basic_block bb)
       pos = movement_possibility (stmt);
       if (pos == MOVE_IMPOSSIBLE)
 	{
-	  if (nonpure_call_p (stmt))
-	    {
-	      maybe_never = true;
-	      outermost = NULL;
-	    }
+	  bool stop = may_not_continue_p (stmt);
 	  /* Make sure to note always_executed_in for stores to make
-	     store-motion work.  */
-	  else if (stmt_makes_single_store (stmt))
+	     store-motion work.  A call that doesn't return doesn't store its
+	     result either.  */
+	  if (stmt_makes_single_store (stmt)
+	      && !(stop && is_gimple_call (stmt)))
 	    {
 	      struct lim_aux_data *lim_data = get_lim_data (stmt);
 	      if (! lim_data)
 		lim_data = init_lim_data (stmt);
 	      lim_data->always_executed_in = outermost;
+	    }
+	  if (stop)
+	    {
+	      maybe_never = true;
+	      outermost = NULL;
 	    }
 	  continue;
 	}
@@ -1400,11 +1403,17 @@ move_computations_worker (basic_block bb)
       remove_phi_node (&bsi, false);
     }
 
+  class loop *always_executed_in = ALWAYS_EXECUTED_IN (bb);
   for (gimple_stmt_iterator bsi = gsi_start_bb (bb); !gsi_end_p (bsi); )
     {
       edge e;
 
       gimple *stmt = gsi_stmt (bsi);
+
+      /* The statements behind one that may not return aren't always executed
+	 even if BB is.  */
+      if (may_not_continue_p (stmt))
+	always_executed_in = NULL;
 
       lim_data = get_lim_data (stmt);
       if (lim_data == NULL)
@@ -1461,18 +1470,18 @@ move_computations_worker (basic_block bb)
       gsi_remove (&bsi, false);
       if (gimple_has_lhs (stmt)
 	  && TREE_CODE (gimple_get_lhs (stmt)) == SSA_NAME
-	  && (!ALWAYS_EXECUTED_IN (bb)
-	      || !(ALWAYS_EXECUTED_IN (bb) == level
-		   || flow_loop_nested_p (ALWAYS_EXECUTED_IN (bb), level))))
+	  && (!always_executed_in
+	      || !(always_executed_in == level
+		   || flow_loop_nested_p (always_executed_in, level))))
 	reset_flow_sensitive_info (gimple_get_lhs (stmt));
       /* In case this is a stmt that is not unconditionally executed
          when the target loop header is executed and the stmt may
 	 invoke undefined integer or pointer overflow rewrite it to
 	 unsigned arithmetic.  */
       if (gimple_needing_rewrite_undefined (stmt, true)
-	  && (!ALWAYS_EXECUTED_IN (bb)
-	      || !(ALWAYS_EXECUTED_IN (bb) == level
-		   || flow_loop_nested_p (ALWAYS_EXECUTED_IN (bb), level))))
+	  && (!always_executed_in
+	      || !(always_executed_in == level
+		   || flow_loop_nested_p (always_executed_in, level))))
 	gsi_insert_seq_on_edge (e, rewrite_to_defined_unconditional (stmt));
       else
 	gsi_insert_on_edge (e, stmt);
@@ -3671,7 +3680,7 @@ fill_always_executed_in (void)
       gimple_stmt_iterator gsi;
       for (gsi = gsi_start_bb (bb); !gsi_end_p (gsi); gsi_next (&gsi))
 	{
-	  if (nonpure_call_p (gsi_stmt (gsi)))
+	  if (may_not_continue_p (gsi_stmt (gsi)))
 	    break;
 	}
 
