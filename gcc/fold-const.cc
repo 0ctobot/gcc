@@ -8566,8 +8566,12 @@ native_encode_initializer (tree init, unsigned char *ptr, int len,
 		  HOST_WIDE_INT bitoff = (pos - rpos) * BITS_PER_UNIT + bpos;
 		  if (!BYTES_BIG_ENDIAN)
 		    w = wi::lshift (w, bitoff);
-		  else
+		  else if (bitoff <= diff)
 		    w = wi::lshift (w, diff - bitoff);
+		  else
+		    /* The end of the bit-field lies beyond the end of
+		       REPR_TYPE, which ends where the requested bytes end.  */
+		    w = wi::lrshift (w, bitoff - diff);
 		  val = wide_int_to_tree (repr_type, w);
 
 		  unsigned char buf[MAX_BITSIZE_MODE_ANY_INT
