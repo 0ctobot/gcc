@@ -12682,12 +12682,13 @@ retry:
     constructor_zeroinit = 0;
 
   /* Handle superfluous braces around string cst as in
-     char x[] = {"foo"}; */
+     char x[] = {"foo"};
+     A string after elements of the array is for the next object.  */
   if (constructor_type
       && !was_designated
       && TREE_CODE (constructor_type) == ARRAY_TYPE
       && INTEGRAL_TYPE_P (TREE_TYPE (constructor_type))
-      && integer_zerop (constructor_unfilled_index))
+      && integer_zerop (constructor_index))
     {
       if (constructor_stack->replacement_value.value)
 	{
