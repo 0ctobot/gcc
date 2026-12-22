@@ -3692,6 +3692,11 @@ operand_compare::operand_equal_p (tree type0, const_tree arg0,
 	      /* Verify that access happens in similar types.  */
 	      if (!types_compatible_p (type0, type1))
 		return false;
+	      /* Verify that the accesses use the same storage order.  */
+	      if (TREE_CODE (arg0) == MEM_REF
+		  && (REF_REVERSE_STORAGE_ORDER (arg0)
+		      != REF_REVERSE_STORAGE_ORDER (arg1)))
+		return false;
 	      /* Verify that accesses are TBAA compatible.  */
 	      if (!alias_ptr_types_compatible_p
 		    (TREE_TYPE (TREE_OPERAND (arg0, 1)),
@@ -3783,7 +3788,10 @@ operand_compare::operand_equal_p (tree type0, const_tree arg0,
 	  return OP_SAME_WITH_NULL (2);
 
 	case BIT_FIELD_REF:
-	  if (!OP_SAME (0))
+	  if (!OP_SAME (0)
+	      || (!(flags & OEP_ADDRESS_OF)
+		  && (REF_REVERSE_STORAGE_ORDER (arg0)
+		      != REF_REVERSE_STORAGE_ORDER (arg1))))
 	    return false;
 	  flags &= ~(OEP_ADDRESS_OF | OEP_ASSUME_WRAPV);
 	  return OP_SAME (1) && OP_SAME (2);
