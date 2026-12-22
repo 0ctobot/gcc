@@ -4189,6 +4189,11 @@ can_move_insns_across (rtx_insn *from, rtx_insn *to,
 	      memrefs_in_across |= MEMREF_VOLATILE;
 	      mem_sets_in_across |= MEMREF_VOLATILE;
 	    }
+	  /* If the call doesn't return, the insns after it are never
+	     executed.  Don't let one that can trap move across it.  */
+	  if (!RTL_CONST_OR_PURE_CALL_P (insn)
+	      || RTL_LOOPING_CONST_OR_PURE_CALL_P (insn))
+	    trapping_insns_in_across = true;
 	}
       if (NONDEBUG_INSN_P (insn))
 	{
