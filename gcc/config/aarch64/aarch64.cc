@@ -28790,9 +28790,9 @@ aarch64_emit_load_exclusive (machine_mode mode, rtx rval,
 			     rtx mem, rtx model_rtx)
 {
   if (mode == TImode)
-    emit_insn (gen_aarch64_load_exclusive_pair (gen_lowpart (DImode, rval),
-						gen_highpart (DImode, rval),
-						mem, model_rtx));
+    emit_insn (gen_aarch64_load_exclusive_pair
+	       (operand_subword (rval, 0, 0, TImode),
+		operand_subword (rval, 1, 0, TImode), mem, model_rtx));
   else
     emit_insn (gen_aarch64_load_exclusive (mode, rval, mem, model_rtx));
 }
