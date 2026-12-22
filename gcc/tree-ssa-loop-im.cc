@@ -238,7 +238,10 @@ mem_ref_hasher::equal (const im_mem_ref *mem1, const ao_ref *obj2)
 	      /* Likewise if there's a canonical ref with alias-set zero.  */
 	      || (mem1->ref_canonical && mem1->mem.ref_alias_set == 0))
 	  && types_compatible_p (TREE_TYPE (mem1->mem.ref),
-				 TREE_TYPE (obj2->ref)));
+				 TREE_TYPE (obj2->ref))
+	  /* The types are the same for either storage order.  */
+	  && (reverse_storage_order_for_component_p (mem1->mem.ref)
+	      == reverse_storage_order_for_component_p (obj2->ref)));
 }
 
 
@@ -3246,6 +3249,10 @@ is_self_write (im_mem_ref *load_ref, im_mem_ref *store_ref)
   if (stored_val != loaded_val)
     return false;
 
+  /* The bytes change if the storage orders differ.  */
+  if (reverse_storage_order_for_component_p (load_ref->mem.ref)
+      != reverse_storage_order_for_component_p (store_ref->mem.ref))
+    return false;
 
   /* TODO: Try to factor this out with mem_ref_hasher::equal
      into im_compare_access_position_and_size
