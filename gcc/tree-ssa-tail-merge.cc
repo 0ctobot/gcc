@@ -1628,6 +1628,53 @@ vop_phi (basic_block bb)
   return NULL;
 }
 
+/* Advance GSI to the next statement that reads memory, starting with the
+   current one, and return it.  Return NULL if there isn't any.  */
+
+static gimple *
+next_vuse_stmt (gimple_stmt_iterator *gsi)
+{
+  for (; !gsi_end_p (*gsi); gsi_next_nondebug (gsi))
+    if (gimple_vuse (gsi_stmt (*gsi)))
+      return gsi_stmt (*gsi);
+  return NULL;
+}
+
+/* The loads of BB2 are about to replace those of its duplicate BB1.  Drop the
+   restrict info of each load that has different restrict info in BB1, since it
+   isn't valid for the paths through BB1.  */
+
+static void
+merge_restrict_info (basic_block bb1, basic_block bb2)
+{
+  gimple_stmt_iterator gsi1 = gsi_start_nondebug_bb (bb1);
+  gimple_stmt_iterator gsi2 = gsi_start_nondebug_bb (bb2);
+  gimple *stmt1, *stmt2;
+
+  while ((stmt1 = next_vuse_stmt (&gsi1)) && (stmt2 = next_vuse_stmt (&gsi2)))
+    {
+      if (gimple_assign_load_p (stmt1) && gimple_assign_load_p (stmt2))
+	{
+	  tree ref1 = gimple_assign_rhs1 (stmt1);
+	  tree ref2 = gimple_assign_rhs1 (stmt2);
+	  while (handled_component_p (ref1))
+	    ref1 = TREE_OPERAND (ref1, 0);
+	  while (handled_component_p (ref2))
+	    ref2 = TREE_OPERAND (ref2, 0);
+	  if (TREE_CODE (ref1) == MEM_REF
+	      && TREE_CODE (ref2) == MEM_REF
+	      && (MR_DEPENDENCE_CLIQUE (ref1) != MR_DEPENDENCE_CLIQUE (ref2)
+		  || MR_DEPENDENCE_BASE (ref1) != MR_DEPENDENCE_BASE (ref2)))
+	    {
+	      MR_DEPENDENCE_CLIQUE (ref2) = 0;
+	      MR_DEPENDENCE_BASE (ref2) = 0;
+	    }
+	}
+      gsi_next_nondebug (&gsi1);
+      gsi_next_nondebug (&gsi2);
+    }
+}
+
 /* Redirect all edges from BB1 to BB2, removes BB1 and marks it as removed.  */
 
 static void
@@ -1638,6 +1685,8 @@ replace_block_by (basic_block bb1, basic_block bb2)
   gphi *bb2_phi;
 
   bb2_phi = vop_phi (bb2);
+
+  merge_restrict_info (bb1, bb2);
 
   /* Mark the basic block as deleted.  */
   mark_basic_block_deleted (bb1);
