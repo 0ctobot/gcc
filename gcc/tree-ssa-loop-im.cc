@@ -2364,6 +2364,8 @@ execute_sm (class loop *loop, im_mem_ref *ref,
 	     UB involved for out-of-bound values.  */
 	  || !mode_can_transfer_bits (TYPE_MODE (TREE_TYPE (ref->mem.ref)))
 	  || TREE_CODE (TREE_TYPE (ref->mem.ref)) == BOOLEAN_TYPE
+	  || (INTEGRAL_TYPE_P (TREE_TYPE (ref->mem.ref))
+	      && !type_has_mode_precision_p (TREE_TYPE (ref->mem.ref)))
 	  || (TREE_CODE (ref->mem.ref) == COMPONENT_REF
 	      && DECL_BIT_FIELD (TREE_OPERAND (ref->mem.ref, 1)))))
     multi_threaded_model_p = true;

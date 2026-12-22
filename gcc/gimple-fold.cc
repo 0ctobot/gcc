@@ -11133,8 +11133,10 @@ gimple_needing_rewrite_undefined (gimple *stmt, bool shift_count)
   /* Boolean loads need special handling as they are treated as a full MODE load
      and don't mask off the bits for the precision.  */
   if (gimple_assign_load_p (as)
-      /* Booleans are the integral type which has this non-masking issue. */
-      && TREE_CODE (lhs_type) == BOOLEAN_TYPE
+      /* Booleans are the integral type which has this non-masking issue.  An
+	 enum can be based on one.  */
+      && (TREE_CODE (lhs_type) == BOOLEAN_TYPE
+	  || TREE_CODE (lhs_type) == ENUMERAL_TYPE)
       /* Only non mode precision booleans are need the masking.  */
       && !type_has_mode_precision_p (lhs_type)
       /* BFR should be the correct thing and just grab the precision.  */
@@ -11246,8 +11248,7 @@ rewrite_to_defined_unconditional (gimple_stmt_iterator *gsi, gimple *stmt,
      and then a cast to the other type so the other bits are masked off
      correctly since the load was done conditionally. It is similar to the VCE
      case below.  */
-  if (gimple_assign_load_p (stmt)
-      && TREE_CODE (TREE_TYPE (lhs)) == BOOLEAN_TYPE)
+  if (gimple_assign_load_p (stmt))
     {
       tree rhs = gimple_assign_rhs1 (stmt);
 
