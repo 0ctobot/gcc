@@ -2160,13 +2160,15 @@ loop_distribution::pg_add_dependence_edges (struct graph *rdg, int dir,
 		 or the two data references have the same base address and
 		 offset, add dependence and consider it alias to each other.
 		 In other words, the dependence cannot be resolved by
-		 runtime alias check.  */
+		 runtime alias check.  This goes for references to different
+		 address spaces as well.  */
 	      if (!DR_BASE_ADDRESS (dr1) || !DR_BASE_ADDRESS (dr2)
 		  || !DR_OFFSET (dr1) || !DR_OFFSET (dr2)
 		  || !DR_INIT (dr1) || !DR_INIT (dr2)
 		  || !DR_STEP (dr1) || !tree_fits_uhwi_p (DR_STEP (dr1))
 		  || !DR_STEP (dr2) || !tree_fits_uhwi_p (DR_STEP (dr2))
-		  || res == 0)
+		  || res == 0
+		  || !runtime_alias_check_p (ddr, NULL, true))
 		this_dir = 2;
 	      /* Data dependence could be resolved by runtime alias check,
 		 record it in ALIAS_DDRS.  */
