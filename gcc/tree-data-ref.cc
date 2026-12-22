@@ -1990,10 +1990,12 @@ prune_runtime_alias_test_list (vec<dr_with_seg_len_pair_t> *alias_pairs,
 	     - If DR_A1 and DR_A2 both have negative "lengths", the combined
 	       length is the lower bound on those lengths.
 
-	     - If DR_A1 and DR_A2 both have positive lengths, the combined
+	     - If neither DR_A1 nor DR_A2 has a negative length, the combined
 	       length is the upper bound on those lengths.
 
-	     Other cases are unlikely to give a useful combination.
+	     Other cases are unlikely to give a useful combination.  This
+	     includes a negative length next to a length of zero, which is
+	     the lower bound of the two when they're compared as sizetype.
 
 	     The lengths both have sizetype, so the sign is taken from
 	     the step instead.  */
@@ -2018,7 +2020,7 @@ prune_runtime_alias_test_list (vec<dr_with_seg_len_pair_t> *alias_pairs,
 	      int sign_a = tree_int_cst_sgn (indicator_a);
 	      int sign_b = tree_int_cst_sgn (indicator_b);
 
-	      if (sign_a <= 0 && sign_b <= 0)
+	      if (sign_a < 0 && sign_b < 0)
 		new_seg_len = lower_bound (seg_len_a1, seg_len_a2);
 	      else if (sign_a >= 0 && sign_b >= 0)
 		new_seg_len = upper_bound (seg_len_a1, seg_len_a2);
