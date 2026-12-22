@@ -29786,9 +29786,9 @@ ix86_expand_cmpxchg_loop (rtx *ptarget_bool, rtx target_val,
   cmp_label = gen_label_rtx ();
   done_label = gen_label_rtx ();
 
-  new_mem = gen_reg_rtx (mode);
-  /* Load memory first.  */
-  expand_atomic_load (new_mem, mem, MEMMODEL_SEQ_CST);
+  /* Load memory first.  If a double word can't be loaded atomically, leave
+     the comparison to cmpxchg.  */
+  new_mem = expand_atomic_load (gen_reg_rtx (mode), mem, MEMMODEL_SEQ_CST);
 
   switch (mode)
     {
@@ -29819,7 +29819,9 @@ ix86_expand_cmpxchg_loop (rtx *ptarget_bool, rtx target_val,
     }
 
   /* Compare mem value with expected value.  */
-  if (doubleword)
+  if (!new_mem)
+    gcc_assert (doubleword);
+  else if (doubleword)
     {
       rtx low_new_mem = gen_lowpart (hmode, new_mem);
       rtx low_exp_input = gen_lowpart (hmode, exp_input);
@@ -29848,11 +29850,14 @@ ix86_expand_cmpxchg_loop (rtx *ptarget_bool, rtx target_val,
 
   if (!loop_label)
   {
-    emit_jump_insn (gen_jump (done_label));
-    emit_barrier ();
-    emit_label (cmp_label);
-    emit_move_insn (target_val, new_mem);
-    emit_label (done_label);
+    if (new_mem)
+      {
+	emit_jump_insn (gen_jump (done_label));
+	emit_barrier ();
+	emit_label (cmp_label);
+	emit_move_insn (target_val, new_mem);
+	emit_label (done_label);
+      }
     ix86_expand_setcc (target_bool, EQ, gen_rtx_REG (CCZmode, FLAGS_REG),
 		       const0_rtx);
   }
@@ -29863,16 +29868,19 @@ ix86_expand_cmpxchg_loop (rtx *ptarget_bool, rtx target_val,
     emit_cmp_and_jump_insns (target_bool, const0_rtx, EQ, const0_rtx,
 			     GET_MODE (target_bool), 1, loop_label,
 			     profile_probability::guessed_never ());
-    emit_jump_insn (gen_jump (done_label));
-    emit_barrier ();
+    if (new_mem)
+      {
+	emit_jump_insn (gen_jump (done_label));
+	emit_barrier ();
 
-    /* If mem is not expected, pause and loop back.  */
-    emit_label (cmp_label);
-    emit_move_insn (target_val, new_mem);
-    emit_insn (gen_pause ());
-    emit_jump_insn (gen_jump (loop_label));
-    emit_barrier ();
-    emit_label (done_label);
+	/* If mem is not expected, pause and loop back.  */
+	emit_label (cmp_label);
+	emit_move_insn (target_val, new_mem);
+	emit_insn (gen_pause ());
+	emit_jump_insn (gen_jump (loop_label));
+	emit_barrier ();
+	emit_label (done_label);
+      }
   }
 
   *ptarget_bool = target_bool;
