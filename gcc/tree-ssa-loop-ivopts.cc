@@ -2364,7 +2364,8 @@ find_interesting_uses_address (struct ivopts_data *data, gimple *stmt,
   if (civ->base_object == NULL_TREE)
     goto fail;
 
-  record_group_use (data, op_p, civ, stmt, USE_REF_ADDRESS, TREE_TYPE (*op_p));
+  record_group_use (data, op_p, civ, stmt, USE_REF_ADDRESS,
+		    ref_type_with_addr_space (*op_p));
   return;
 
 fail:
@@ -8119,7 +8120,8 @@ rewrite_use_address (struct ivopts_data *data,
     alias_ptr_type = get_alias_ptr_type_for_ptr_address (use);
   else
     {
-      gcc_assert (type == TREE_TYPE (*use->op_p));
+      gcc_assert (TYPE_MAIN_VARIANT (type)
+		  == TYPE_MAIN_VARIANT (TREE_TYPE (*use->op_p)));
       unsigned int align = get_object_alignment (*use->op_p);
       if (align != TYPE_ALIGN (type))
 	type = build_aligned_type (type, align);

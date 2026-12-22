@@ -6268,6 +6268,13 @@ extern tree drop_tree_overflow (tree);
    object being referenced.  */
 extern tree get_base_address (tree t);
 
+/* Return the address space that a memory reference is in.  */
+extern addr_space_t ref_addr_space (tree);
+
+/* Return the type of a memory reference, qualified with the address space that
+   the reference is in.  */
+extern tree ref_type_with_addr_space (tree);
+
 /* Return a tree of sizetype representing the size, in bytes, of the element
    of EXP, an ARRAY_REF or an ARRAY_RANGE_REF.  */
 extern tree array_ref_element_size (tree);

@@ -13491,6 +13491,34 @@ get_base_address (tree t)
   return t;
 }
 
+/* Return the address space that the memory reference REF is in.  This is what
+   expansion goes by: the type that the pointer that REF is based on points to,
+   or the type of the variable.  */
+
+addr_space_t
+ref_addr_space (tree ref)
+{
+  while (handled_component_p (ref))
+    ref = TREE_OPERAND (ref, 0);
+  if (TREE_CODE (ref) == MEM_REF || TREE_CODE (ref) == TARGET_MEM_REF)
+    return TYPE_ADDR_SPACE (TREE_TYPE (TREE_TYPE (TREE_OPERAND (ref, 0))));
+  return TYPE_ADDR_SPACE (TREE_TYPE (ref));
+}
+
+/* Return the type of the memory reference REF, qualified with the address space
+   that REF is in.  The type alone doesn't always tell that.  For example, the
+   two parts of a complex number have an unqualified type.  */
+
+tree
+ref_type_with_addr_space (tree ref)
+{
+  tree type = TREE_TYPE (ref);
+  addr_space_t as = ref_addr_space (ref);
+  if (TYPE_ADDR_SPACE (type) == as)
+    return type;
+  return build_qualified_type (type, {TYPE_QUALS_NO_ADDR_SPACE (type), as});
+}
+
 /* Return a tree of sizetype representing the size, in bytes, of the element
    of EXP, an ARRAY_REF or an ARRAY_RANGE_REF.  */
 
