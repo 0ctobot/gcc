@@ -8957,6 +8957,13 @@ force_int_to_mode (rtx x, scalar_int_mode mode, scalar_int_mode xmode,
   else
     fuller_mask = ((HOST_WIDE_INT_1U << (floor_log2 (mask) + 1)) - 1);
 
+  /* The number of low-order bits up to the highest-order bit in MASK.  MASK
+     is sign-extended if MODE is wider than HOST_WIDE_INT, so its topmost bit
+     stands for all the higher bits of MODE as well.  */
+  int mask_width = floor_log2 (mask) + 1;
+  if (mask_width == HOST_BITS_PER_WIDE_INT)
+    mask_width = MAX (mask_width, GET_MODE_PRECISION (mode));
+
   switch (code)
     {
     case CLOBBER:
@@ -9250,7 +9257,8 @@ force_int_to_mode (rtx x, scalar_int_mode mode, scalar_int_mode xmode,
 	 shift the sign bit to the appropriate location.  */
 
       if (CONST_INT_P (XEXP (x, 1)) && INTVAL (XEXP (x, 1)) >= 0
-	  && INTVAL (XEXP (x, 1)) < HOST_BITS_PER_WIDE_INT)
+	  && INTVAL (XEXP (x, 1)) < HOST_BITS_PER_WIDE_INT
+	  && mask_width <= HOST_BITS_PER_WIDE_INT)
 	{
 	  unsigned HOST_WIDE_INT nonzero;
 	  int i;
@@ -9314,7 +9322,7 @@ force_int_to_mode (rtx x, scalar_int_mode mode, scalar_int_mode xmode,
 	  && CONST_INT_P (XEXP (x, 1))
 	  && INTVAL (XEXP (x, 1)) >= 0
 	  && (INTVAL (XEXP (x, 1))
-	      <= GET_MODE_PRECISION (xmode) - (floor_log2 (mask) + 1))
+	      <= GET_MODE_PRECISION (xmode) - mask_width)
 	  && GET_CODE (XEXP (x, 0)) == ASHIFT
 	  && XEXP (XEXP (x, 0), 1) == XEXP (x, 1))
 	return force_to_mode (XEXP (XEXP (x, 0), 0), mode, mask, next_select);
