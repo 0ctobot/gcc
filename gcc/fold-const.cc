@@ -521,9 +521,9 @@ negate_expr_p (tree t)
 	return true;
       /* In general we can't negate B in A / B, because if A is INT_MIN and
 	 B is 1, we may turn this into INT_MIN / -1 which is undefined
-	 and actually traps on some architectures.  */
+	 and actually traps on some architectures, even if overflow
+	 wraps.  */
       if (! ANY_INTEGRAL_TYPE_P (TREE_TYPE (t))
-	  || TYPE_OVERFLOW_WRAPS (TREE_TYPE (t))
 	  || (TREE_CODE (TREE_OPERAND (t, 1)) == INTEGER_CST
 	      && ! integer_onep (TREE_OPERAND (t, 1))))
 	return negate_expr_p (TREE_OPERAND (t, 1));
@@ -704,9 +704,9 @@ fold_negate_expr_1 (location_t loc, tree t)
 				TREE_OPERAND (t, 1));
       /* In general we can't negate B in A / B, because if A is INT_MIN and
 	 B is 1, we may turn this into INT_MIN / -1 which is undefined
-	 and actually traps on some architectures.  */
+	 and actually traps on some architectures, even if overflow
+	 wraps.  */
       if ((! ANY_INTEGRAL_TYPE_P (TREE_TYPE (t))
-	   || TYPE_OVERFLOW_WRAPS (TREE_TYPE (t))
 	   || (TREE_CODE (TREE_OPERAND (t, 1)) == INTEGER_CST
 	       && ! integer_onep (TREE_OPERAND (t, 1))))
 	  && negate_expr_p (TREE_OPERAND (t, 1)))
