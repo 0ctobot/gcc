@@ -29084,6 +29084,12 @@ aarch64_split_compare_and_swap (rtx operands[])
       x = aarch64_gen_compare_zero_and_branch (NE, scratch, label1);
       aarch64_emit_unlikely_jump (x);
 
+      /* Speculation tracking can't use a CBNZ, and the comparison that takes
+	 its place sets the condition flags.  They have to tell whether RVAL
+	 is equal to OLDVAL, so compare the two again.  */
+      if (aarch64_track_speculation)
+	aarch64_gen_compare_reg (NE, rval, oldval);
+
       label2 = label3;
     }
 
