@@ -76,9 +76,6 @@ along with GCC; see the file COPYING3.  If not see
 #include "opts.h"
 #include "gimple-range.h"
 #include "rtl-iter.h"
-#include "ipa-utils.h"
-#include "ipa-modref-tree.h"
-#include "ipa-modref.h"
 
 /* Some systems use __main in a way incompatible with its use in gcc, in these
    cases use the macros NAME__MAIN to give a quoted symbol and SYMBOL__MAIN to
@@ -344,8 +341,6 @@ static unsigned stack_vars_alloc;
 static unsigned stack_vars_num;
 static hash_map<tree, unsigned> *decl_to_stack_part;
 
-#define INVALID_STACK_INDEX ((unsigned)-1)
-
 /* Conflict bitmaps go on this obstack.  This allows us to destroy
    all of them in one big sweep.  */
 static bitmap_obstack stack_var_bitmap_obstack;
@@ -591,310 +586,18 @@ visit_conflict (gimple *, tree op, tree, void *data)
   return false;
 }
 
-/* A cache for ssa name to address of stack variables.
-   When taking into account if a ssa name refers to an
-   address of a stack variable, we need to walk the
-   expressions backwards to find the addresses. This
-   cache is there so we don't need to walk the expressions
-   all the time.  */
-struct vars_ssa_cache
+/* The cache of the stack variables whose addresses SSA names refer to.  */
+class stack_vars_ssa_cache : public vars_ssa_cache
 {
-private:
-  /* Currently an entry is a bitmap of all of the known stack variables
-     addresses that are referenced by the ssa name.
-     When the bitmap is the nullptr, then there is no cache.
-     Currently only empty bitmaps are shared.
-     The reason for why empty cache is not just a null is so we know the
-     cache for an entry is filled in.  */
-  struct entry
-  {
-    bitmap bmap = nullptr;
-  };
-  entry *vars_ssa_caches;
 public:
+  stack_vars_ssa_cache () : vars_ssa_cache (cfun) {}
 
-  vars_ssa_cache();
-  ~vars_ssa_cache();
-  const_bitmap operator() (tree name);
-  void dump (FILE *file);
-
-private:
-  /* Can't copy. */
-  vars_ssa_cache(const vars_ssa_cache&) = delete;
-  vars_ssa_cache(vars_ssa_cache&&) = delete;
-
-  /* The shared empty bitmap.  */
-  bitmap empty;
-
-  /* Unshare the index, currently only need
-     to unshare if the entry was empty. */
-  void unshare(int indx)
+protected:
+  unsigned decl_index (tree decl) final override
   {
-    if (vars_ssa_caches[indx].bmap == empty)
-	vars_ssa_caches[indx].bmap = BITMAP_ALLOC (&stack_var_bitmap_obstack);
+    return decl_stack_index (decl);
   }
-  void create (tree);
-  bool exists (tree use);
-  void add_one (tree old_name, unsigned);
-  bool update (tree old_name, tree use);
 };
-
-/* Constructor of the cache, create the cache array. */
-vars_ssa_cache::vars_ssa_cache ()
-{
-  vars_ssa_caches = new entry[num_ssa_names]{};
-
-  /* Create the shared empty bitmap too. */
-  empty = BITMAP_ALLOC (&stack_var_bitmap_obstack);
-}
-
-/* Delete the array. The bitmaps will be freed
-   when stack_var_bitmap_obstack is freed.  */
-vars_ssa_cache::~vars_ssa_cache ()
-{
-  delete []vars_ssa_caches;
-}
-
-/* Create an empty entry for the USE ssa name.  */
-void
-vars_ssa_cache::create (tree use)
-{
-  int num = SSA_NAME_VERSION (use);
-  if (vars_ssa_caches[num].bmap)
-    return;
-  vars_ssa_caches[num].bmap = empty;
-}
-
-/* Returns true if the cache for USE exists.  */
-bool
-vars_ssa_cache::exists (tree use)
-{
-  int num = SSA_NAME_VERSION (use);
-  return vars_ssa_caches[num].bmap != nullptr;
-}
-
-/* Add to USE's bitmap for stack variable IDX.  */
-void
-vars_ssa_cache::add_one (tree use, unsigned idx)
-{
-  gcc_assert (idx != INVALID_STACK_INDEX);
-  int num = SSA_NAME_VERSION (use);
-  gcc_assert (vars_ssa_caches[num].bmap);
-  unshare (num);
-  bitmap_set_bit (vars_ssa_caches[num].bmap, idx);
-}
-
-/* Update cache of OLD_NAME from the USE's cache. */
-bool
-vars_ssa_cache::update (tree old_name, tree use)
-{
-  if (old_name == use)
-    return false;
-  int num = SSA_NAME_VERSION (use);
-  int old_num = SSA_NAME_VERSION (old_name);
-
-  /* If the old name was empty, then there is nothing to be updated. */
-  if (vars_ssa_caches[num].bmap == empty)
-    return false;
-  unshare (old_num);
-  return bitmap_ior_into (vars_ssa_caches[old_num].bmap, vars_ssa_caches[num].bmap);
-}
-
-/* Dump out the cache. Note empty and non-filled
-   in ssa names are not printed out. */
-void
-vars_ssa_cache::dump (FILE *file)
-{
-  fprintf (file, "var ssa address cache\n");
-  for (unsigned num = 0; num < num_ssa_names; num++)
-    {
-      if (!vars_ssa_caches[num].bmap
-	  || vars_ssa_caches[num].bmap == empty)
-	continue;
-      fprintf (file, "_%d refers to:\n", num);
-      bitmap_iterator bi;
-      unsigned i;
-      EXECUTE_IF_SET_IN_BITMAP (vars_ssa_caches[num].bmap, 0, i, bi)
-	{
-	  fputc ('\t', file);
-	  print_generic_expr (file, stack_vars[i].decl, dump_flags);
-	}
-      fputc ('\n', file);
-  }
-  fputc ('\n', file);
-}
-
-/* Return true if the result of call C can hold an address in a variable that
-   argument I points to and can still be in use after the end of that variable's
-   scope.  The results of most const and pure functions, like a length or a
-   count, can't, and they shouldn't keep the variable from sharing its stack
-   slot.  */
-
-static bool
-call_result_outlives_arg_p (gcall *c, unsigned i)
-{
-  /* Points-to analysis relies on this flag for the result of a call too.
-     EAF_UNUSED doesn't tell the same, since __builtin_assume_aligned has it for
-     the argument that it returns.  */
-  if (gimple_call_arg_flags (c, i) & EAF_NOT_RETURNED_DIRECTLY)
-    return false;
-
-  int flags = gimple_call_flags (c);
-  if (flags & ECF_CONST)
-    return true;
-  if (!(flags & ECF_PURE))
-    return false;
-
-  /* The end of the scope changes memory, so FRE can only reuse the result of a
-     pure call after it if IPA modref knows what the callee reads.  FRE looks at
-     the same summary as this, since a scope only gets a second copy when a loop
-     is unrolled or peeled.  That's after IPA, and by then only the summary of
-     the current function can still change.  */
-  tree callee = gimple_call_fndecl (c);
-  if (callee && recursive_call_p (current_function_decl, callee))
-    return true;
-  modref_summary *summary = get_modref_function_summary (c, NULL);
-  return summary && !summary->global_memory_read;
-}
-
-/* Returns the filled in cache for NAME.
-   This will fill in the cache if it does not exist already.
-   Returns an empty for ssa names that can't contain pointers
-   (only integral types and pointer types will contain pointers).  */
-
-const_bitmap
-vars_ssa_cache::operator() (tree name)
-{
-  gcc_assert (TREE_CODE (name) == SSA_NAME);
-
-  if (!POINTER_TYPE_P (TREE_TYPE (name))
-      && !ANY_INTEGRAL_TYPE_P (TREE_TYPE (name)))
-    return empty;
-
-  if (exists (name))
-    return vars_ssa_caches[SSA_NAME_VERSION (name)].bmap;
-
-  auto_vec<std::pair<tree,tree>, 4> work_list;
-  auto_vec<std::pair<tree,tree>, 4> update_cache_list;
-
-  work_list.safe_push (std::make_pair (name, name));
-
-  while (!work_list.is_empty ())
-    {
-      auto item = work_list.pop();
-      tree use = item.first;
-      tree old_name = item.second;
-      if (TREE_CODE (use) == ADDR_EXPR)
-	{
-	  tree op = TREE_OPERAND (use, 0);
-	  op = get_base_address (op);
-	  unsigned idx = decl_stack_index (op);
-	  if (idx != INVALID_STACK_INDEX)
-	    add_one (old_name, idx);
-	  /* &p_1->f points into whatever p_1 points to, so walk the pointer
-	     operands of the base too.  LIM can hoist an address like this out
-	     of a loop, which leaves it as the only mention of those variables
-	     inside the loop.  */
-	  else if (op
-		   && (TREE_CODE (op) == MEM_REF
-		       || TREE_CODE (op) == TARGET_MEM_REF))
-	    for (int i = 0; i < TREE_OPERAND_LENGTH (op); i++)
-	      if (tree base = TREE_OPERAND (op, i))
-		work_list.safe_push (std::make_pair (base, old_name));
-	  continue;
-	}
-
-      if (TREE_CODE (use) != SSA_NAME)
-	continue;
-
-      if (!POINTER_TYPE_P (TREE_TYPE (use))
-	  && !ANY_INTEGRAL_TYPE_P (TREE_TYPE (use)))
-	continue;
-
-      /* Mark the old ssa name needs to be update from the use. */
-      update_cache_list.safe_push (item);
-
-      /* If the cache exists for the use, don't try to recreate it. */
-      if (exists (use))
-	{
-	  /* Update the cache here, this can reduce the number of
-	     times through the update loop below.  */
-	  update (old_name, use);
-	  continue;
-	}
-
-      /* Create the cache bitmap for the use and also
-	 so we don't go into an infinite loop for some phi nodes with loops.  */
-      create (use);
-
-      gimple *g = SSA_NAME_DEF_STMT (use);
- 
-      /* CONSTRUCTOR here is always a vector initialization,
-	 walk each element too. */
-      if (gimple_assign_single_p (g)
-	  && TREE_CODE (gimple_assign_rhs1 (g)) == CONSTRUCTOR)
-	{
-	  tree ctr = gimple_assign_rhs1 (g);
-	  unsigned i;
-	  tree elm;
-	  FOR_EACH_CONSTRUCTOR_VALUE (CONSTRUCTOR_ELTS (ctr), i, elm)
-	    work_list.safe_push (std::make_pair (elm, use));
-	}
-      /* For assignments, walk each operand for possible addresses.
-	 For PHI nodes, walk each argument. */
-      else if (gassign *a = dyn_cast <gassign *> (g))
-	{
-	  /* operand 0 is the lhs. */
-	  for (unsigned i = 1; i < gimple_num_ops (g); i++)
-	    {
-	      tree op = gimple_op (a, i);
-	      /* A const call can return the address inside a complex or vector
-		 value, as .ADD_OVERFLOW does, and then the call is only reached
-		 through one of these wrapped around its result.  */
-	      if (TREE_CODE (op) == REALPART_EXPR
-		  || TREE_CODE (op) == IMAGPART_EXPR
-		  || TREE_CODE (op) == BIT_FIELD_REF
-		  || TREE_CODE (op) == VIEW_CONVERT_EXPR)
-		op = TREE_OPERAND (op, 0);
-	      work_list.safe_push (std::make_pair (op, use));
-	    }
-	}
-      else if (gphi *p = dyn_cast <gphi *> (g))
-	for (unsigned i = 0; i < gimple_phi_num_args (p); ++i)
-	  work_list.safe_push (std::make_pair (gimple_phi_arg_def (p, i), use));
-      /* A const or pure call can return a pointer derived from one of its
-	 arguments, as in an accessor returning &p->f.  LIM can hoist a const
-	 call out of a loop just like &p->f itself, and FRE can reuse the result
-	 of either kind of call after the variable's scope has ended.  Both leave
-	 the result as the only mention of the variable, so walk the arguments
-	 too.  Other calls stay where they are, and so does the mention of the
-	 variable in their arguments.  */
-      else if (gcall *c = dyn_cast <gcall *> (g))
-	{
-	  for (unsigned i = 0; i < gimple_call_num_args (c); ++i)
-	    if (call_result_outlives_arg_p (c, i))
-	      work_list.safe_push (std::make_pair (gimple_call_arg (c, i),
-						   use));
-	}
-    }
-
-  /* Update the cache. Note a loop is needed as phi nodes could
-     cause a loop to form. The number of times through this loop
-     will be small though.  */
-  bool changed;
-  do {
-    changed = false;
-    unsigned int i;
-    std::pair<tree,tree> *e;
-    FOR_EACH_VEC_ELT_REVERSE (update_cache_list, i, e)
-      {
-	if (update (e->second, e->first))
-	  changed = true;
-      }
-  } while (changed);
-
-  return vars_ssa_caches[SSA_NAME_VERSION (name)].bmap;
-}
 
 /* Helper function for add_scope_conflicts_1.  For USE on
    a stmt, if it is a SSA_NAME and in its defining statement
@@ -1128,7 +831,7 @@ add_scope_conflicts (void)
   int *rpo;
   int n_bbs;
 
-  vars_ssa_cache cache;
+  stack_vars_ssa_cache cache;
 
   /* We approximate the live range of a stack variable by taking the first
      mention of its name as starting point(s), and by the end-of-scope
@@ -1167,7 +870,7 @@ add_scope_conflicts (void)
     add_scope_conflicts_1 (cache, bb, work, true);
 
   if (dump_file && (dump_flags & TDF_DETAILS))
-    cache.dump (dump_file);
+    cache.dump (dump_file, [] (unsigned i) { return stack_vars[i].decl; });
 
   free (rpo);
   BITMAP_FREE (work);

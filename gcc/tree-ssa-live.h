@@ -267,6 +267,68 @@ extern void debug (tree_live_info_d &ref);
 extern void debug (tree_live_info_d *ptr);
 extern void dump_live_info (FILE *, tree_live_info_p, int);
 
+#define INVALID_STACK_INDEX ((unsigned)-1)
+
+/* A cache for ssa name to address of stack variables.
+   When taking into account if a ssa name refers to an
+   address of a stack variable, we need to walk the
+   expressions backwards to find the addresses. This
+   cache is there so we don't need to walk the expressions
+   all the time.  */
+struct vars_ssa_cache
+{
+private:
+  /* Currently an entry is a bitmap of all of the known stack variables
+     addresses that are referenced by the ssa name.
+     When the bitmap is the nullptr, then there is no cache.
+     Currently only empty bitmaps are shared.
+     The reason for why empty cache is not just a null is so we know the
+     cache for an entry is filled in.  */
+  struct entry
+  {
+    bitmap bmap = nullptr;
+  };
+  entry *vars_ssa_caches;
+
+  /* The function that the names belong to.  */
+  struct function *fn;
+
+  /* Obstack to allocate the bitmaps on.  */
+  bitmap_obstack obstack;
+public:
+
+  vars_ssa_cache (struct function *);
+  virtual ~vars_ssa_cache ();
+  const_bitmap operator() (tree name);
+  void dump (FILE *file, tree (*index_decl) (unsigned));
+
+protected:
+  /* Return the index of DECL, or INVALID_STACK_INDEX if DECL isn't one of the
+     variables that the user of the cache is interested in.  DECL can also be
+     null or something else than a decl.  */
+  virtual unsigned decl_index (tree decl) = 0;
+
+private:
+  /* Can't copy. */
+  vars_ssa_cache(const vars_ssa_cache&) = delete;
+  vars_ssa_cache(vars_ssa_cache&&) = delete;
+
+  /* The shared empty bitmap.  */
+  bitmap empty;
+
+  /* Unshare the index, currently only need
+     to unshare if the entry was empty. */
+  void unshare(int indx)
+  {
+    if (vars_ssa_caches[indx].bmap == empty)
+	vars_ssa_caches[indx].bmap = BITMAP_ALLOC (&obstack);
+  }
+  void create (tree);
+  bool exists (tree use);
+  void add_one (tree old_name, unsigned);
+  bool update (tree old_name, tree use);
+};
+
 typedef hash_map<int_hash <unsigned int, -1U>, unsigned int> live_vars_map;
 extern vec<bitmap_head> compute_live_vars (struct function *, live_vars_map *);
 extern bitmap live_vars_at_stmt (vec<bitmap_head> &, live_vars_map *,
