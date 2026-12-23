@@ -10477,11 +10477,12 @@
 	 (and:DI (match_dup 2)
 		 (const_int 1)))
     (set (match_operand:QI 0 "register_operand")
-	 (subreg:QI (match_dup 4) 0))]
+	 (match_dup 5))]
   "TARGET_SVE"
   {
     operands[2] = gen_reg_rtx (DImode);
     operands[4] = gen_reg_rtx (DImode);
+    operands[5] = gen_lowpart (QImode, operands[4]);
   }
 )
 
