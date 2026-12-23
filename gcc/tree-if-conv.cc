@@ -3219,6 +3219,32 @@ predicate_rhs_code (gimple *stmt, tree mask, tree cond,
   return new_stmt;
 }
 
+/* REF is what a conditional store writes to, and its type is an integer that's
+   narrower than its mode.  Return a reference to all bits of the mode with an
+   unsigned type.  Insert the calculation of the address before GSI.  */
+
+static tree
+full_mode_ref (gimple_stmt_iterator *gsi, tree ref)
+{
+  scalar_int_mode mode = SCALAR_INT_TYPE_MODE (TREE_TYPE (ref));
+  tree type = build_nonstandard_integer_type (GET_MODE_BITSIZE (mode), 1);
+  unsigned int align = get_object_alignment (ref);
+  if (align < TYPE_ALIGN (type))
+    type = build_aligned_type (type, align);
+
+  mark_addressable (ref);
+  tree addr_type = build_pointer_type (ref_type_with_addr_space (ref));
+  tree addr = build_fold_addr_expr_with_type (ref, addr_type);
+  addr = force_gimple_operand_gsi (gsi, addr, true, NULL_TREE, true,
+				   GSI_SAME_STMT);
+  tree full_ref = fold_build2 (MEM_REF, type, addr,
+			       build_zero_cst (reference_alias_ptr_type (ref)));
+  REF_REVERSE_STORAGE_ORDER (full_ref)
+    = reverse_storage_order_for_component_p (ref);
+  copy_ref_info (full_ref, ref);
+  return full_ref;
+}
+
 /* Predicate each write to memory in LOOP.
 
    This function transforms control flow constructs containing memory
@@ -3441,6 +3467,24 @@ predicate_statements (loop_p loop)
 	      tree lhs = gimple_assign_lhs (stmt);
 	      tree rhs = gimple_assign_rhs1 (stmt);
 	      tree type = TREE_TYPE (lhs);
+
+	      /* The converted store writes the old value back if the condition
+		 is false.  That value can have any bits set in the mode of
+		 TYPE, for example when TYPE is _Bool and the memory contains
+		 another member of a union.  Access the whole mode to preserve
+		 them, see cond_store_replacement.  A bit-field store only
+		 touches the bits of the field.  */
+	      if (INTEGRAL_TYPE_P (type)
+		  && !type_has_mode_precision_p (type)
+		  && TREE_CODE (lhs) != BIT_FIELD_REF
+		  && (TREE_CODE (lhs) != COMPONENT_REF
+		      || !DECL_BIT_FIELD (TREE_OPERAND (lhs, 1))))
+		{
+		  lhs = full_mode_ref (&gsi, lhs);
+		  gimple_assign_set_lhs (stmt, lhs);
+		  type = TREE_TYPE (lhs);
+		  rhs = fold_convert (type, rhs);
+		}
 
 	      lhs = ifc_temp_var (type, unshare_expr (lhs), &gsi);
 	      rhs = ifc_temp_var (type, unshare_expr (rhs), &gsi);
