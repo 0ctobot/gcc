@@ -1438,10 +1438,15 @@ translate_vuse_through_block (vec<vn_reference_op_s> operands,
     *same_valid = true;
 
   /* If value-numbering provided a memory state for this
-     that dominates PHIBLOCK we can just use that.  */
-  if (gimple_nop_p (def)
-      || (gimple_bb (def) != phiblock
-	  && dominated_by_p (CDI_DOMINATORS, phiblock, gimple_bb (def))))
+     that dominates PHIBLOCK we can just use that, unless the operands were
+     translated.  On its way to this memory state, value-numbering skips a store
+     through the same pointer at another offset.  When the store is in a loop,
+     the pointer can have another value there than in the reference, so the
+     store can change what the translated reference reads.  */
+  if (same_valid
+      && (gimple_nop_p (def)
+	  || (gimple_bb (def) != phiblock
+	      && dominated_by_p (CDI_DOMINATORS, phiblock, gimple_bb (def)))))
     return vuse;
 
   /* We have pruned expressions that are killed in PHIBLOCK via
