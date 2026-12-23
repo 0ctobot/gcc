@@ -3629,7 +3629,7 @@
 ;;   cmn    x1, #1
 ;;   cset   w0, eq
 ;;
-;; or with SVE enabled
+;; or with SVE enabled on little-endian targets
 ;;
 ;;  ptrue  p1.b, vl16
 ;;  cmpeq  p0.b, p1/z, z1.b, #0
@@ -3641,7 +3641,7 @@
 		    UNSPEC_ANDV))]
   "TARGET_SIMD"
 {
-  if (TARGET_SVE)
+  if (TARGET_SVE && !BYTES_BIG_ENDIAN)
     {
       machine_mode full_mode = aarch64_full_sve_mode (<VEL>mode).require ();
       rtx in = force_lowpart_subreg (full_mode, operands[1], <MODE>mode);
@@ -3692,7 +3692,7 @@
 ;;   cmp    x1, 0
 ;;   cset   w0, ne
 ;;
-;; or with SVE enabled
+;; or with SVE enabled on little-endian targets
 ;;
 ;;   ptrue  p1.b, vl16
 ;;   cmpne  p0.b, p1/z, z1.b, #0
@@ -3704,7 +3704,7 @@
 		    UNSPEC_IORV))]
   "TARGET_SIMD"
 {
-  if (TARGET_SVE)
+  if (TARGET_SVE && !BYTES_BIG_ENDIAN)
     {
       machine_mode full_mode = aarch64_full_sve_mode (<VEL>mode).require ();
       rtx in = force_lowpart_subreg (full_mode, operands[1], <MODE>mode);
@@ -3757,7 +3757,7 @@
 ;;  fmov  w1, s3
 ;;  and   w0, w1, 1
 ;;
-;; or with SVE enabled
+;; or with SVE enabled on little-endian targets
 ;;
 ;;   ptrue  p1.b, vl16
 ;;   cmpne  p0.b, p1/z, z1+.b, #0
@@ -3770,7 +3770,7 @@
 		    UNSPEC_XORV))]
   "TARGET_SIMD"
 {
-  if (TARGET_SVE)
+  if (TARGET_SVE && !BYTES_BIG_ENDIAN)
     {
       machine_mode full_mode = aarch64_full_sve_mode (<VEL>mode).require ();
       rtx in = force_lowpart_subreg (full_mode, operands[1], <MODE>mode);
