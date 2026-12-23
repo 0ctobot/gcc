@@ -631,13 +631,23 @@ split_loop (class loop *loop1)
 	    || !tree_int_cst_equal (iv.step, niter.control.step))
 	  continue;
 
+	/* The split evaluates both operands of the condition in front of the
+	   loop.  Don't do this with a value that may be undefined unless the
+	   condition is always evaluated.  */
+	gcond *guard_stmt = as_a<gcond *> (*gsi_last_bb (bbs[i]));
+	tree bound = gimple_cond_rhs (guard_stmt);
+	if (!dominated_by_p (CDI_DOMINATORS, exit1->src, bbs[i])
+	    && (ssa_name_maybe_undef_p (guard_iv)
+		|| (TREE_CODE (bound) == SSA_NAME
+		    && ssa_name_maybe_undef_p (bound))))
+	  continue;
+
 	/* Find a loop PHI node that defines guard_iv directly,
 	   or create one doing that.  */
 	gphi *phi = find_or_create_guard_phi (loop1, guard_iv, &iv);
 	if (!phi)
 	  continue;
 	const tree phi_result = gimple_phi_result (phi);
-	gcond *guard_stmt = as_a<gcond *> (*gsi_last_bb (bbs[i]));
 	tree guard_init = PHI_ARG_DEF_FROM_EDGE (phi,
 						 loop_preheader_edge (loop1));
 
@@ -1800,6 +1810,7 @@ tree_ssa_split_loops (void)
   gcc_assert (scev_initialized_p ());
 
   calculate_dominance_info (CDI_POST_DOMINATORS);
+  mark_ssa_maybe_undefs ();
 
   for (auto loop : loops_list (cfun, LI_INCLUDE_ROOT))
     loop->aux = NULL;
