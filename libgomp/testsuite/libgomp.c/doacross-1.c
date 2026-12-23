@@ -1,4 +1,5 @@
 // { dg-additional-options "-Wno-deprecated-openmp" }
+// { dg-additional-options "-Wno-stringop-overflow" }
 extern void abort (void);
 
 #define N 256
