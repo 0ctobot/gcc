@@ -7432,6 +7432,22 @@ ipa_write_return_summaries (output_block *ob)
     }
 }
 
+/* Compare the noted function pointer stores *PA and *PB by the record type and
+   the offset of the field, for qsort.  */
+
+static int
+noted_fnptr_store_cmp (const void *pa, const void *pb)
+{
+  const noted_fnptr_store *a = *(const noted_fnptr_store *const *) pa;
+  const noted_fnptr_store *b = *(const noted_fnptr_store *const *) pb;
+
+  if (a->rec_type != b->rec_type)
+    return TYPE_UID (a->rec_type) < TYPE_UID (b->rec_type) ? -1 : 1;
+  if (a->fld_offset != b->fld_offset)
+    return a->fld_offset < b->fld_offset ? -1 : 1;
+  return 0;
+}
+
 /* Write jump functions for nodes in SET.  */
 
 void
@@ -7474,14 +7490,22 @@ ipa_prop_write_jump_functions (void)
      that WPA doesn't take a single store in another unit as the only one.  */
   if (noted_fnptrs_in_records)
     {
-      streamer_write_uhwi (ob, noted_fnptrs_in_records->elements ());
-      for (auto iter = noted_fnptrs_in_records->begin ();
-	   iter != noted_fnptrs_in_records->end();
-	   ++iter)
+      auto_vec<noted_fnptr_store *> stores
+	(noted_fnptrs_in_records->elements ());
+      for (noted_fnptr_store *store : *noted_fnptrs_in_records)
+	stores.quick_push (store);
+
+      /* The hash depends on TYPE_UIDs, which vary with the timing of garbage
+	 collection.  Sort the stores since the order in which WPA first sees
+	 the functions affects the generated code.  */
+      stores.qsort (noted_fnptr_store_cmp);
+
+      streamer_write_uhwi (ob, stores.length ());
+      for (noted_fnptr_store *store : stores)
 	{
-	  stream_write_tree (ob, (*iter)->rec_type, true);
-	  stream_write_tree (ob, (*iter)->fn, true);
-	  streamer_write_uhwi (ob, (*iter)->fld_offset);
+	  stream_write_tree (ob, store->rec_type, true);
+	  stream_write_tree (ob, store->fn, true);
+	  streamer_write_uhwi (ob, store->fld_offset);
 	}
     }
   else
