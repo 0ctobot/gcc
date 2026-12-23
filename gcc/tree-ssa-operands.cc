@@ -110,6 +110,7 @@ class operands_scanner
 	build_vdef = NULL_TREE;
 	fn = fun;
 	stmt = statement;
+	verifying = false;
       }
 
     /* Create an operands cache for STMT.  */
@@ -138,6 +139,9 @@ class operands_scanner
     /* Statement to work on.  */
     gimple *stmt;
 
+    /* True if STMT is only being verified.  */
+    bool verifying;
+
     /* Takes elements from build_uses and turns them into use operands of STMT.  */
     void finalize_ssa_uses ();
 
@@ -163,6 +167,8 @@ class operands_scanner
     /* Add virtual operands for STMT.  FLAGS is as in get_expr_operands.  */
     void add_virtual_operand (int flags);
 
+    /* Mark the base address of REF as having its address taken.  */
+    void mark_address_taken (tree ref);
 
     /* Add *VAR_P to the appropriate operand array for statement STMT.
        FLAGS is as in get_expr_operands.  If *VAR_P is a GIMPLE register,
@@ -615,10 +621,15 @@ operands_scanner::add_stmt_operand (tree *var_p, int flags)
    other valid GIMPLE memory reference (structure reference, array,
    etc).  */
 
-static void
-mark_address_taken (tree ref)
+void
+operands_scanner::mark_address_taken (tree ref)
 {
   tree var;
+
+  /* Don't let verification undo execute_update_addresses_taken, which clears
+     TREE_ADDRESSABLE on variables that an asm accesses through a MEM_REF.  */
+  if (verifying)
+    return;
 
   /* Note that it is *NOT OKAY* to use the target of a COMPONENT_REF
      as the only thing we take the address of.  If VAR is a structure,
@@ -1032,6 +1043,7 @@ operands_scanner::verify_ssa_operands ()
   gcc_assert (!cfun->gimple_df->ssa_renaming_needed);
 
   /* build_ssa_operands w/o finalizing them.  */
+  verifying = true;
   gimple_set_has_volatile_ops (stmt, false);
   start_ssa_stmt_operands ();
   parse_ssa_operands ();
