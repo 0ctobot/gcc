@@ -3948,6 +3948,11 @@ optimize_range_tests_var_bound (enum tree_code opcode, int first, int length,
       if (rhs2 == NULL_TREE)
 	continue;
 
+      /* The program doesn't use rhs2 if EXP is negative, and rhs2 may be
+	 undefined then.  The range of rhs2 ignores that.  */
+      if (ssa_name_maybe_undef_p (rhs2))
+	continue;
+
       wide_int nz = get_nonzero_bits (rhs2);
       if (wi::neg_p (nz))
 	continue;
