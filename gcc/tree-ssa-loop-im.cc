@@ -474,7 +474,15 @@ movement_possibility (gimple *stmt)
 	    if (gimple_code (stmt) == GIMPLE_PHI
 		&& gimple_phi_num_args (stmt) > 1)
 	      return MOVE_IMPOSSIBLE;
-	    return MOVE_PRESERVE_EXECUTION;
+	    /* Don't add a use of an undefined value or of a PHI that merges
+	       one in front of the loop either.  Any other marked operand is
+	       computed from such a value, so moving STMT only uses the result
+	       of a computation that's done in front of the loop anyway.  The
+	       passes that follow also mark what STMT computes.  */
+	    if (gimple_code (SSA_NAME_DEF_STMT (USE_FROM_PTR (use_p)))
+		== GIMPLE_PHI
+		|| ssa_undefined_value_p (USE_FROM_PTR (use_p), false))
+	      return MOVE_PRESERVE_EXECUTION;
 	  }
     }
   return pos;

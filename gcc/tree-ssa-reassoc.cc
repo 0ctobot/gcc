@@ -648,8 +648,14 @@ can_reassociate_op_p (tree op)
 {
   if (TREE_CODE (op) == SSA_NAME && SSA_NAME_OCCURS_IN_ABNORMAL_PHI (op))
     return false;
-  /* Uninitialized variables can't participate in reassociation. */
-  if (TREE_CODE (op) == SSA_NAME && ssa_name_maybe_undef_p (op))
+  /* Uninitialized variables can't participate in reassociation, because the
+     combined condition of several blocks could use one where the original
+     conditions don't.  Vectors are fine since these conditions only have scalar
+     operands.  A vector can count as uninitialized even if all of its elements
+     are set, like the results of many AVX-512 intrinsics.  */
+  if (TREE_CODE (op) == SSA_NAME
+      && !VECTOR_TYPE_P (TREE_TYPE (op))
+      && ssa_name_maybe_undef_p (op))
     return false;
   /* Make sure asm goto outputs do not participate in reassociation since
      we have no way to find an insertion place after asm goto.  */

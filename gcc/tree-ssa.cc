@@ -1425,28 +1425,47 @@ ssa_undefined_value_p (tree t, bool partial)
 }
 
 
-/* Return TRUE iff there are any non-PHI uses of VAR that dominate the
-   end of BB.  If we return TRUE and BB is a loop header, then VAR we
-   be assumed to be defined within the loop, even if it is marked as
-   maybe-undefined.  */
+/* Return true if the vector that STMT creates with a BIT_INSERT_EXPR may have
+   an undefined element, given the marks that are set so far.  A vector that's
+   filled one element at a time starts out undefined, but it's defined once
+   every element is set to a defined value.  */
 
-bool
-ssa_name_any_use_dominates_bb_p (tree var, basic_block bb)
+static bool
+vector_insert_maybe_undef_p (gimple *stmt)
 {
-  imm_use_iterator iter;
-  use_operand_p use_p;
-  FOR_EACH_IMM_USE_FAST (use_p, iter, var)
-    {
-      if (is_a <gphi *> (USE_STMT (use_p))
-	  || is_gimple_debug (USE_STMT (use_p)))
-	continue;
-      basic_block dombb = gimple_bb (USE_STMT (use_p));
-      if (dominated_by_p (CDI_DOMINATORS, bb, dombb))
-	return true;
-    }
+  tree vec = gimple_assign_lhs (stmt);
+  tree elt_size = TYPE_SIZE (TREE_TYPE (TREE_TYPE (vec)));
+  int limit = param_ssa_name_def_chain_limit;
+  auto_bitmap set;
 
+  while (TREE_CODE (vec) == SSA_NAME)
+    {
+      stmt = SSA_NAME_DEF_STMT (vec);
+      if (!is_gimple_assign (stmt)
+	  || gimple_assign_rhs_code (stmt) != BIT_INSERT_EXPR)
+	return ssa_name_maybe_undef_p (vec);
+
+      /* Give up on a part that isn't exactly one element.  */
+      tree elt = gimple_assign_rhs2 (stmt);
+      if (limit-- <= 0
+	  || !tree_int_cst_equal (TYPE_SIZE (TREE_TYPE (elt)), elt_size))
+	return true;
+
+      /* This walks backwards, which is why only the first insertion that it
+	 finds for an element counts.  */
+      if (bitmap_set_bit (set, tree_to_uhwi (gimple_assign_rhs3 (stmt))))
+	{
+	  if (TREE_CODE (elt) == SSA_NAME && ssa_name_maybe_undef_p (elt))
+	    return true;
+	  if (known_eq (bitmap_count_bits (set),
+			TYPE_VECTOR_SUBPARTS (TREE_TYPE (vec))))
+	    return false;
+	}
+      vec = gimple_assign_rhs1 (stmt);
+    }
   return false;
 }
+
 
 /* Mark as maybe_undef any SSA_NAMEs that are unsuitable as ivopts
    candidates for potentially involving undefined behavior.  */
@@ -1455,6 +1474,7 @@ void
 mark_ssa_maybe_undefs (void)
 {
   auto_vec<tree> queue;
+  auto_vec<gimple *> filled;
 
   /* Scan all SSA_NAMEs, marking the definitely-undefined ones as
      maybe-undefined and queuing them for propagation, while clearing
@@ -1476,8 +1496,12 @@ mark_ssa_maybe_undefs (void)
 	}
     }
 
-  /* Now propagate maybe-undefined from a DEF to any other PHI that
-     uses it, as long as there isn't any intervening use of DEF.  */
+  /* Now mark everything that's computed from a marked name.  A statement that
+     uses a name doesn't prove that the name is defined, even if the statement
+     is always executed.  The front ends evaluate both operands of some && and
+     || expressions, and a vectorized loop evaluates its conditional code in
+     every iteration.  Whatever is invariant in this code is even evaluated in
+     front of the loop.  */
   while (!queue.is_empty ())
     {
       var = queue.pop ();
@@ -1485,29 +1509,23 @@ mark_ssa_maybe_undefs (void)
       use_operand_p use_p;
       FOR_EACH_IMM_USE_FAST (use_p, iter, var)
 	{
-	  /* Any uses of VAR that aren't PHI args imply VAR must be
-	     defined, otherwise undefined behavior would have been
-	     definitely invoked.  Only PHI args may hold
-	     maybe-undefined values without invoking undefined
-	     behavior for that reason alone.  */
-	  if (!is_a <gphi *> (USE_STMT (use_p)))
-	    continue;
-	  gphi *phi = as_a <gphi *> (USE_STMT (use_p));
-
-	  tree def = gimple_phi_result (phi);
-	  if (ssa_name_maybe_undef_p (def))
+	  gimple *use_stmt = USE_STMT (use_p);
+	  tree def = gimple_get_lhs (use_stmt);
+	  if (!def
+	      || TREE_CODE (def) != SSA_NAME
+	      || ssa_name_maybe_undef_p (def))
 	    continue;
 
-	  /* Look for any uses of the maybe-unused SSA_NAME that
-	     dominates the block that reaches the incoming block
-	     corresponding to the PHI arg in which it is mentioned.
-	     That means we can assume the SSA_NAME is defined in that
-	     path, so we only mark a PHI result as maybe-undef if we
-	     find an unused reaching SSA_NAME.  */
-	  int idx = phi_arg_index_from_use (use_p);
-	  basic_block bb = gimple_phi_arg_edge (phi, idx)->src;
-	  if (ssa_name_any_use_dominates_bb_p (var, bb))
-	    continue;
+	  /* Leave out a vector whose elements are all set.  One of them may
+	     still get a mark later, so look at the vector again then.  */
+	  if (is_gimple_assign (use_stmt)
+	      && gimple_assign_rhs_code (use_stmt) == BIT_INSERT_EXPR
+	      && VECTOR_TYPE_P (TREE_TYPE (def))
+	      && !vector_insert_maybe_undef_p (use_stmt))
+	    {
+	      filled.safe_push (use_stmt);
+	      continue;
+	    }
 
 	  ssa_name_set_maybe_undef (def);
 	  queue.safe_push (def);
@@ -1515,6 +1533,21 @@ mark_ssa_maybe_undefs (void)
 	    fprintf (dump_file, "marking _%i as maybe-undef because of _%i\n",
 		     SSA_NAME_VERSION (def), SSA_NAME_VERSION (var));
 	}
+
+      if (queue.is_empty ())
+	for (gimple *stmt : filled)
+	  {
+	    tree def = gimple_assign_lhs (stmt);
+	    if (ssa_name_maybe_undef_p (def)
+		|| !vector_insert_maybe_undef_p (stmt))
+	      continue;
+
+	    ssa_name_set_maybe_undef (def);
+	    queue.safe_push (def);
+	    if (dump_file && (dump_flags & TDF_DETAILS))
+	      fprintf (dump_file, "marking _%i as maybe-undef because of an "
+		       "element\n", SSA_NAME_VERSION (def));
+	  }
     }
 }
 

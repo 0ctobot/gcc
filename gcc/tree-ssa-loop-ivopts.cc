@@ -3079,12 +3079,9 @@ get_loop_invariant_expr (struct ivopts_data *data, tree inv_expr)
    behavior.  */
 
 static tree
-find_ssa_undef (tree *tp, int *walk_subtrees, void *bb_)
+find_ssa_undef (tree *tp, int *walk_subtrees, void *)
 {
-  basic_block bb = (basic_block) bb_;
-  if (TREE_CODE (*tp) == SSA_NAME
-      && ssa_name_maybe_undef_p (*tp)
-      && !ssa_name_any_use_dominates_bb_p (*tp, bb))
+  if (TREE_CODE (*tp) == SSA_NAME && ssa_name_maybe_undef_p (*tp))
     return *tp;
   if (!EXPR_P (*tp))
     *walk_subtrees = 0;
@@ -3121,7 +3118,7 @@ add_candidate_1 (struct ivopts_data *data, tree base, tree step, bool important,
   /* If BASE contains undefined SSA names make sure we only record
      the original IV.  */
   bool involves_undefs = false;
-  if (walk_tree (&base, find_ssa_undef, data->current_loop->header, NULL))
+  if (walk_tree (&base, find_ssa_undef, NULL, NULL))
     {
       if (pos != IP_ORIGINAL)
 	return NULL;

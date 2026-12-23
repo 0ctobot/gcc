@@ -56,7 +56,6 @@ extern bool ssa_defined_default_def_p (tree t);
 extern bool ssa_undefined_value_p (tree, bool = true);
 
 
-bool ssa_name_any_use_dominates_bb_p (tree var, basic_block bb);
 extern void mark_ssa_maybe_undefs (void);
 
 /* Return TRUE iff VAR is marked as maybe-undefined.  See
