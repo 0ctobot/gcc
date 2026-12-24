@@ -5721,6 +5721,26 @@ scev_probably_wraps_p (tree var, tree base, tree step,
   return true;
 }
 
+/* STMT, a statement of basic block BB, is removed from the IL.  Remove the
+   iteration bounds recorded for it from the loops BB is in.  */
+
+void
+remove_stmt_from_niter_bounds (basic_block bb, gimple *stmt)
+{
+  for (class loop *loop = bb->loop_father; loop; loop = loop_outer (loop))
+    for (class nb_iter_bound **p = &loop->bounds; *p; )
+      {
+	class nb_iter_bound *bound = *p;
+	if (bound->stmt == stmt)
+	  {
+	    *p = bound->next;
+	    ggc_free (bound);
+	  }
+	else
+	  p = &bound->next;
+      }
+}
+
 /* Frees the information on upper bounds on numbers of iterations of LOOP.  */
 
 void

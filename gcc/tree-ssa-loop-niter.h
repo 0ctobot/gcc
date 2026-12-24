@@ -56,6 +56,7 @@ extern tree get_niter_type_bound (tree, tree, tree);
 extern bool scev_probably_wraps_p (tree, tree, tree, gimple *,
 				   class loop *, bool, tree * = nullptr);
 extern void free_numbers_of_iterations_estimates (class loop *);
+extern void remove_stmt_from_niter_bounds (basic_block, gimple *);
 extern void free_numbers_of_iterations_estimates (function *);
 extern tree simplify_replace_tree (tree, tree,
 				   tree, tree (*)(tree, void *) = NULL,
