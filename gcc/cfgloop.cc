@@ -1565,6 +1565,19 @@ verify_loop_structure (void)
 		 " released SSA name %qE", i, loop->nb_iterations, ref);
 	  err = 1;
 	}
+
+      /* Check that the statements iteration bounds were recorded for are
+	 still in the IL.  */
+      if (current_ir_type () == IR_GIMPLE)
+	for (class nb_iter_bound *bound = loop->bounds; bound;
+	     bound = bound->next)
+	  if (!gimple_bb (bound->stmt))
+	    {
+	      error ("an iteration bound of loop %d was recorded for a"
+		     " statement that is not in the IL", i);
+	      err = 1;
+	      break;
+	    }
     }
 
   /* Check irreducible loops.  */
