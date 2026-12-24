@@ -920,6 +920,7 @@ loop_outermost (class loop *loop)
   return (*loop->superloops)[1];
 }
 
+extern void remove_stmt_from_niter_bounds (basic_block, gimple *);
 extern void record_niter_bound (class loop *, const widest_int &, bool, bool);
 extern HOST_WIDE_INT get_estimated_loop_iterations_int (class loop *);
 extern HOST_WIDE_INT get_max_loop_iterations_int (const class loop *);

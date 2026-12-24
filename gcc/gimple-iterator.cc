@@ -33,6 +33,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "tree-ssa.h"
 #include "value-prof.h"
 #include "gimplify.h"
+#include "cfgloop.h"
 
 /* Return true if VAR has no uses at all, including no debug uses.  */
 
@@ -461,6 +462,8 @@ gsi_replace (gimple_stmt_iterator *gsi, gimple *stmt, bool update_eh_info)
   gimple_duplicate_stmt_histograms (cfun, stmt, cfun, orig_stmt);
 
   /* Free all the data flow information for ORIG_STMT.  */
+  if (gsi_bb (*gsi) && gsi_bb (*gsi)->loop_father)
+    remove_stmt_from_niter_bounds (gsi_bb (*gsi), orig_stmt);
   gimple_set_bb (orig_stmt, NULL);
   gimple_remove_stmt_histograms (cfun, orig_stmt);
   delink_stmt_imm_use (orig_stmt);
@@ -577,10 +580,14 @@ gsi_remove (gimple_stmt_iterator *i, bool remove_permanently)
   if (gimple_code (stmt) != GIMPLE_PHI)
     insert_debug_temps_for_defs (i);
 
+  basic_block bb = gimple_bb (stmt);
   gimple_set_bb (stmt, NULL);
 
   if (remove_permanently)
     {
+      if (bb && bb->loop_father)
+	remove_stmt_from_niter_bounds (bb, stmt);
+
       /* Free all the data flow information for STMT.  */
       delink_stmt_imm_use (stmt);
       gimple_set_modified (stmt, true);

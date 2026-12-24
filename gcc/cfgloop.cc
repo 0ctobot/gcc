@@ -1886,6 +1886,26 @@ get_loop_location (class loop *loop)
   return dump_user_location_t::from_function_decl (current_function_decl);
 }
 
+/* STMT, a statement of basic block BB, is removed from the IL.  Remove the
+   iteration bounds that were recorded for it from the loops BB is in.  */
+
+void
+remove_stmt_from_niter_bounds (basic_block bb, gimple *stmt)
+{
+  for (class loop *loop = bb->loop_father; loop; loop = loop_outer (loop))
+    for (class nb_iter_bound **p = &loop->bounds; *p; )
+      {
+	class nb_iter_bound *bound = *p;
+	if (bound->stmt == stmt)
+	  {
+	    *p = bound->next;
+	    ggc_free (bound);
+	  }
+	else
+	  p = &bound->next;
+      }
+}
+
 /* Records that every statement in LOOP is executed I_BOUND times.
    REALISTIC is true if I_BOUND is expected to be close to the real number
    of iterations.  UPPER is true if we are sure the loop iterates at most
